@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="64" height="64" role="img" aria-label="XaLL AI Logo">
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#090d16"/>
+  <g>
+    <path fill="#f8fafc" fill-rule="evenodd" d="M 296.00 104.00 L 408.00 104.00 L 216.00 408.00 L 104.00 408.00 Z M 309.98 129.36 L 361.98 129.36 L 202.02 382.64 L 150.02 382.64 Z"/>
+    <path fill="#f8fafc" fill-rule="evenodd" d="M 104.00 104.00 L 216.00 104.00 L 248.00 154.67 L 192.00 243.33 Z M 150.02 129.36 L 202.02 129.36 L 218.00 154.67 L 192.00 195.83 Z"/>
+    <path fill="#68d0dd" fill-rule="evenodd" d="M 264.00 357.33 L 320.00 268.67 L 408.00 408.00 L 296.00 408.00 Z M 294.00 357.33 L 320.00 316.17 L 361.98 382.64 L 309.98 382.64 Z"/>
+    <path fill="#449da7" d="M 294.00 357.33 L 320.00 316.17 L 361.98 382.64 L 309.98 382.64 Z"/>
+  </g>
+</svg>

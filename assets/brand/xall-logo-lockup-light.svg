@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="XaLL AI">
+  <rect width="1280" height="360" rx="28" fill="#f8fafc"/>
+  <g transform="translate(190, 26) scale(0.60)">
+    <path fill="#090d16" fill-rule="evenodd" d="M 296.00 104.00 L 408.00 104.00 L 216.00 408.00 L 104.00 408.00 Z M 307.18 124.29 L 371.18 124.29 L 204.82 387.71 L 140.82 387.71 Z"/>
+    <path fill="#090d16" fill-rule="evenodd" d="M 104.00 104.00 L 216.00 104.00 L 247.00 153.08 L 191.00 241.75 Z M 140.82 124.29 L 204.82 124.29 L 223.00 153.08 L 191.00 203.75 Z"/>
+    <path fill="#226c75" fill-rule="evenodd" d="M 265.00 358.92 L 321.00 270.25 L 408.00 408.00 L 296.00 408.00 Z M 289.00 358.92 L 321.00 308.25 L 371.18 387.71 L 307.18 387.71 Z"/>
+    <path fill="#33848e" d="M 289.00 358.92 L 321.00 308.25 L 371.18 387.71 L 307.18 387.71 Z"/>
+    <path fill="#1b5860" d="M 289.00 358.92 L 321.00 308.25 L 371.18 387.71 Z"/>
+  </g>
+  <text x="506" y="236" fill="#090d16" font-family="Inter, 'Space Grotesk', 'DejaVu Sans', system-ui, -apple-system, sans-serif" font-size="164" font-weight="700" letter-spacing="-4">XaLL</text>
+  <text x="866" y="154" fill="#226c75" font-family="Inter, 'Space Grotesk', 'DejaVu Sans', system-ui, sans-serif" font-size="56" font-weight="600" letter-spacing="3">AI</text>
+</svg>

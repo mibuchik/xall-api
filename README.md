@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/xall-logo-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/xall-logo-lockup-light.svg" />
+    <img alt="XaLL AI" src="assets/brand/xall-logo-lockup-dark.svg" width="520" />
+  </picture>
+</p>
+
 # XaLL API Gateway (`xall-api`)
 
 Headless local-first API gateway for **XaLL AI** (`XaLLmi LeM` 9B & `XaLLbi IoN` 35B) running over `xall-turbo` (`127.0.0.1:11435`).
