@@ -1,0 +1,14 @@
+[Unit]
+Description=XaLL API Gateway (Headless OpenAI / Responses / Anthropic Claude Code Proxy)
+After=network-online.target xall-turbo.service
+Wants=xall-turbo.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/xall-api serve
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
