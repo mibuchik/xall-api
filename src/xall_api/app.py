@@ -186,7 +186,12 @@ def create_app(
             "model": route.upstream_model,
             "reasoning_effort": body.get("reasoning_effort") or route.reasoning_effort,
         }
-        if (
+        if route.reasoning_effort == "none":
+            existing_kwargs = upstream_payload.get("chat_template_kwargs")
+            merged_kwargs = dict(existing_kwargs) if isinstance(existing_kwargs, dict) else {}
+            merged_kwargs.setdefault("enable_thinking", False)
+            upstream_payload["chat_template_kwargs"] = merged_kwargs
+        elif (
             route.thinking_budget
             and route.thinking_budget > 0
             and "thinking_budget_tokens" not in upstream_payload

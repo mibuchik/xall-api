@@ -56,7 +56,9 @@ def responses_to_chat_request(body: dict[str, Any], route: RouteDecision) -> dic
         "stream": bool(body.get("stream", False)),
         "reasoning_effort": route.reasoning_effort,
     }
-    if route.thinking_budget and route.thinking_budget > 0:
+    if route.reasoning_effort == "none":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif route.thinking_budget and route.thinking_budget > 0:
         payload["thinking_budget_tokens"] = route.thinking_budget
         payload["reasoning_budget_message"] = (
             "\n\nConsidering the limited time by the user, "

@@ -270,8 +270,8 @@ async def test_claude_code_inline_think_tag_stream_split(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_ion_ultra_low_enforces_64_token_thinking_budget(tmp_path: Path) -> None:
-    """IoN (thinking-only Qwen3-30B-A3B) on ultra_low must forward a 64-token budget + Qwen3 stop message."""
+async def test_ion_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
+    """IoN (Qwen3.5-35B-A3B) on ultra_low must disable thinking natively via reasoning_effort=none & enable_thinking=False."""
     db = GatewayDB(tmp_path / "ion_ultralow.db")
     cfg = GatewayConfig(db_path=tmp_path / "ion_ultralow.db")
     mock = _MockClaudeUpstream()
@@ -280,11 +280,11 @@ async def test_ion_ultra_low_enforces_64_token_thinking_budget(tmp_path: Path) -
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "reasoning_content": "Quick.", "content": "Привет!"},
+                "message": {"role": "assistant", "content": "Привет!"},
                 "finish_reason": "stop",
             }
         ],
-        "usage": {"prompt_tokens": 20, "completion_tokens": 8},
+        "usage": {"prompt_tokens": 20, "completion_tokens": 4},
     }
     app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
     key, _ = db.create_key("ion-ul")
@@ -306,9 +306,7 @@ async def test_ion_ultra_low_enforces_64_token_thinking_budget(tmp_path: Path) -
         assert r.headers["X-XaLL-Effort"] == "ultra_low"
 
     assert mock.last_payload is not None
-    assert mock.last_payload["thinking_budget_tokens"] == 64
-    assert "Considering the limited time by the user" in mock.last_payload["reasoning_budget_message"]
-    sys_msg = mock.last_payload["messages"][0]
-    assert sys_msg["role"] == "system"
-    assert "ultra_low" in sys_msg["content"]
+    assert mock.last_payload["reasoning_effort"] == "none"
+    assert mock.last_payload["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_budget_tokens" not in mock.last_payload
     db.close()

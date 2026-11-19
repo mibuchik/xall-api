@@ -154,11 +154,6 @@ def resolve_route(
             if req_budget > 0:
                 budget = req_budget
 
-    # Thinking-only IoN ignores `reasoning_effort: "none"` in its chat template;
-    # enforce a tight 64-token thinking cap on ultra_low so simple queries finish in ~4-5s instead of 55s.
-    if "ion" in upstream.lower() and (budget is None or budget == 0) and chosen_effort == "ultra_low":
-        budget = 64
-
     return RouteDecision(
         requested_model=requested_model,
         upstream_model=upstream,

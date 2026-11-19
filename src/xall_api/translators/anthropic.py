@@ -147,9 +147,6 @@ def anthropic_to_openai_request(body: dict[str, Any], route: RouteDecision) -> d
     """Translate Anthropic `/v1/messages` request payload to OpenAI/xall-turbo `/v1/chat/completions`."""
     oa_messages: list[dict[str, Any]] = []
     sys_text = _convert_system_blocks(body.get("system"))
-    if route.effort == "ultra_low" and "ion" in route.upstream_model.lower():
-        ultra_low_hint = "Режим ultra_low: не рассуждай длинно, переходи сразу к краткому и точному финальному ответу."
-        sys_text = f"{sys_text}\n\n{ultra_low_hint}" if sys_text else ultra_low_hint
     if sys_text:
         oa_messages.append({"role": "system", "content": sys_text})
     oa_messages.extend(_convert_anthropic_messages(body.get("messages") or []))
@@ -161,7 +158,9 @@ def anthropic_to_openai_request(body: dict[str, Any], route: RouteDecision) -> d
         "stream": bool(body.get("stream", False)),
         "reasoning_effort": route.reasoning_effort,
     }
-    if route.thinking_budget and route.thinking_budget > 0:
+    if route.reasoning_effort == "none":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif route.thinking_budget and route.thinking_budget > 0:
         payload["thinking_budget_tokens"] = route.thinking_budget
         payload["reasoning_budget_message"] = (
             "\n\nConsidering the limited time by the user, "
