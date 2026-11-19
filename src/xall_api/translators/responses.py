@@ -56,8 +56,12 @@ def responses_to_chat_request(body: dict[str, Any], route: RouteDecision) -> dic
         "stream": bool(body.get("stream", False)),
         "reasoning_effort": route.reasoning_effort,
     }
-    if route.reasoning_effort != "none" and route.thinking_budget and route.thinking_budget > 0:
+    if route.thinking_budget and route.thinking_budget > 0:
         payload["thinking_budget_tokens"] = route.thinking_budget
+        payload["reasoning_budget_message"] = (
+            "\n\nConsidering the limited time by the user, "
+            "I have to give the solution based on the thinking directly now.\n"
+        )
     if body.get("max_output_tokens") is not None:
         payload["max_tokens"] = int(body["max_output_tokens"])
     elif body.get("max_tokens") is not None:

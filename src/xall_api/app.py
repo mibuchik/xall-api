@@ -187,12 +187,16 @@ def create_app(
             "reasoning_effort": body.get("reasoning_effort") or route.reasoning_effort,
         }
         if (
-            route.reasoning_effort != "none"
-            and route.thinking_budget
+            route.thinking_budget
             and route.thinking_budget > 0
             and "thinking_budget_tokens" not in upstream_payload
         ):
             upstream_payload["thinking_budget_tokens"] = route.thinking_budget
+            upstream_payload.setdefault(
+                "reasoning_budget_message",
+                "\n\nConsidering the limited time by the user, "
+                "I have to give the solution based on the thinking directly now.\n",
+            )
 
         headers = _route_headers(route)
         t0 = time.monotonic()

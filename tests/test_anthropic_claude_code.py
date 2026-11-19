@@ -267,3 +267,48 @@ async def test_claude_code_inline_think_tag_stream_split(tmp_path: Path) -> None
         assert thinking_txt == "plan"
         assert answer_txt == "Final answer"
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_ion_ultra_low_enforces_64_token_thinking_budget(tmp_path: Path) -> None:
+    """IoN (thinking-only Qwen3-30B-A3B) on ultra_low must forward a 64-token budget + Qwen3 stop message."""
+    db = GatewayDB(tmp_path / "ion_ultralow.db")
+    cfg = GatewayConfig(db_path=tmp_path / "ion_ultralow.db")
+    mock = _MockClaudeUpstream()
+    mock.non_stream_resp = {
+        "id": "chatcmpl-ion-1",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "reasoning_content": "Quick.", "content": "Привет!"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 8},
+    }
+    app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
+    key, _ = db.create_key("ion-ul")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r = await client.post(
+            "/v1/messages",
+            json={
+                "model": "xallbi-ion",
+                "effort": "ultra_low",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "Привет"}],
+            },
+            headers={"x-api-key": key},
+        )
+        assert r.status_code == 200
+        assert r.headers["X-XaLL-Routed-Model"] == "xallbi-ion:latest"
+        assert r.headers["X-XaLL-Effort"] == "ultra_low"
+
+    assert mock.last_payload is not None
+    assert mock.last_payload["thinking_budget_tokens"] == 64
+    assert "Considering the limited time by the user" in mock.last_payload["reasoning_budget_message"]
+    sys_msg = mock.last_payload["messages"][0]
+    assert sys_msg["role"] == "system"
+    assert "ultra_low" in sys_msg["content"]
+    db.close()
