@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
@@ -151,7 +152,7 @@ class UpstreamClient:
             return
 
     async def ensure_peer_upstream_idle(self, target_url: str) -> None:
-        """Unload any loaded model on the peer llama-server router before switching VRAM."""
+        """Unload any active/sleeping model on the peer llama-server router and wait for VRAM release."""
         if not self.cfg.exclusive_vram_guard or not self.cfg.ion_upstream_url:
             return
         primary = self.cfg.upstream_url.rstrip("/")
@@ -160,18 +161,36 @@ class UpstreamClient:
             return
         peer_url = secondary if target_url.rstrip("/") == primary else primary
         try:
-            r = await self._client.get(f"{peer_url}/v1/models", timeout=1.5)
+            r = await self._client.get(f"{peer_url}/v1/models", timeout=2.0)
             if r.status_code != 200:
                 return
+            unloaded_any = False
             for item in (r.json() or {}).get("data") or []:
                 status = item.get("status")
                 mid = item.get("id")
-                if mid and isinstance(status, dict) and status.get("value") == "loaded":
+                state_val = status.get("value") if isinstance(status, dict) else None
+                if mid and state_val in {"loaded", "loading", "sleeping"}:
                     await self._client.post(
                         f"{peer_url}/models/unload",
                         json={"model": str(mid)},
-                        timeout=5.0,
+                        timeout=8.0,
                     )
+                    unloaded_any = True
+            if unloaded_any:
+                # Wait briefly until peer child process exits and CUDA releases VRAM
+                for _ in range(15):
+                    await asyncio.sleep(0.25)
+                    chk = await self._client.get(f"{peer_url}/v1/models", timeout=2.0)
+                    if chk.status_code != 200:
+                        break
+                    active = [
+                        it.get("id")
+                        for it in (chk.json() or {}).get("data") or []
+                        if isinstance(it.get("status"), dict)
+                        and it["status"].get("value") in {"loaded", "loading", "sleeping"}
+                    ]
+                    if not active:
+                        break
         except (httpx.HTTPError, ValueError):
             return
 
