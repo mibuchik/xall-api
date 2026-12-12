@@ -178,7 +178,7 @@ class UpstreamClient:
                     unloaded_any = True
             if unloaded_any:
                 # Wait briefly until peer child process exits and CUDA releases VRAM
-                for _ in range(15):
+                for _ in range(40):
                     await asyncio.sleep(0.25)
                     chk = await self._client.get(f"{peer_url}/v1/models", timeout=2.0)
                     if chk.status_code != 200:
