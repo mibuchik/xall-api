@@ -33,15 +33,26 @@ Requests can target `xallmi-lem`, `xallmi-hom`, `xallbi-ion`, `xallbi-com`, `xal
 
 Requires Python 3.12+ and a local `llama-server` / `xall-turbo` backend.
 
-### Quick install (`uv` or `pip`)
+### Quick install (`pip` or `uv`)
 
 ```bash
-# Direct from GitHub (works immediately on Linux, Windows, macOS)
-uv tool install git+https://github.com/mibuchik/xall-api.git
-
-# Or via PyPI (once published)
+pip install xall-api
+# or
 uv tool install xall-api
-# pip install xall-api
+```
+
+### Zero-config CLI launcher (Claude Code, OpenCode, XaLL Code, Aider, Codex)
+
+```bash
+# Auto-initializes key, starts local gateway if needed, and launches the target CLI:
+xall-api launch claude
+xall-api launch opencode
+xall-api launch xall-code
+xall-api launch aider --model xall-auto-compact
+xall-api launch codex
+
+# Inspect how xall-auto routes a prompt (zero GPU cost):
+xall-api route "Audit race condition in distributed lock"
 ```
 
 ### From source

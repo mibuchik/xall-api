@@ -65,12 +65,37 @@ def _error_response(
     return JSONResponse(status_code=status_code, content=body, headers=headers)
 
 
-def _route_headers(route: RouteDecision) -> dict[str, str]:
-    return {
-        "X-XaLL-Routed-Model": route.upstream_model,
+def _route_headers(route: RouteDecision, fallback_info: dict[str, Any] | None = None) -> dict[str, str]:
+    used_fb = bool(fallback_info and fallback_info.get("used"))
+    routed_model = str(fallback_info["model"]) if used_fb and fallback_info and fallback_info.get("model") else route.upstream_model
+    headers = {
+        "X-XaLL-Routed-Model": routed_model,
         "X-XaLL-Effort": route.effort,
-        "X-XaLL-Route-Reason": route.reason,
+        "X-XaLL-Route-Reason": f"fallback:{route.reason}" if used_fb else route.reason,
     }
+    if used_fb:
+        headers["X-XaLL-Fallback"] = "true"
+    return headers
+
+
+async def _call_chat_completion(
+    upstream: Any,
+    payload: dict[str, Any],
+    fallback_info: dict[str, Any],
+) -> dict[str, Any]:
+    if isinstance(upstream, UpstreamClient):
+        return await upstream.chat_completion(payload, used_fallback_out=fallback_info)
+    return await upstream.chat_completion(payload)
+
+
+def _call_stream_chat_completion(
+    upstream: Any,
+    payload: dict[str, Any],
+    fallback_info: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    if isinstance(upstream, UpstreamClient):
+        return upstream.stream_chat_completion(payload, used_fallback_out=fallback_info)
+    return upstream.stream_chat_completion(payload)
 
 
 async def _read_bounded_json(request: Request, max_bytes: int) -> dict[str, Any]:
@@ -296,6 +321,9 @@ def create_app(
             "version": __version__,
             "queue": gateway_queue.snapshot(),
             "upstream": up,
+            "fallback_configured": bool(
+                isinstance(gateway_upstream, UpstreamClient) and gateway_upstream.fallback_configured()
+            ),
         }
 
     @app.get("/v1/models")
@@ -303,6 +331,39 @@ def create_app(
         authenticator.authenticate(request, consume_rpm=True, check_quota=False)
         upstream_ids = await gateway_upstream.list_upstream_models()
         return {"object": "list", "data": build_model_catalog(config, upstream_ids)}
+
+    @app.post("/v1/routes/explain")
+    async def explain_route(request: Request) -> JSONResponse:
+        authenticator.authenticate(request, consume_rpm=True, check_quota=False)
+        body = await _read_bounded_json(request, config.max_request_body_bytes)
+        requested_model = str(body.get("model") or "xall-auto")
+        explicit_effort = body.get("effort")
+        mega_think = bool(body.get("mega_think", False))
+        thinking_cfg = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
+        route = resolve_route(
+            requested_model,
+            config,
+            explicit_effort=str(explicit_effort) if explicit_effort else None,
+            mega_think=mega_think,
+            thinking_config=thinking_cfg,
+            messages=body.get("messages"),
+            has_tools=bool(body.get("tools")),
+        )
+        return JSONResponse(
+            content={
+                "requested_model": route.requested_model,
+                "upstream_model": route.upstream_model,
+                "effort": route.effort,
+                "reasoning_effort": route.reasoning_effort,
+                "thinking_budget": route.thinking_budget,
+                "mega_think": route.mega_think,
+                "reason": route.reason,
+                "fallback_configured": bool(
+                    isinstance(gateway_upstream, UpstreamClient) and gateway_upstream.fallback_configured()
+                ),
+            },
+            headers=_route_headers(route),
+        )
 
     # ------------------------------------------------------------------
     # Protocol 1: OpenAI Chat Completions (`/v1/chat/completions`)
@@ -328,6 +389,7 @@ def create_app(
             explicit_effort=str(explicit_effort) if explicit_effort else None,
             mega_think=mega_think,
             messages=body.get("messages"),
+            has_tools=bool(body.get("tools")),
         )
         eff_norm = normalize_upstream_reasoning_effort(
             str(body["reasoning_effort"]) if body.get("reasoning_effort") else None,
@@ -361,26 +423,32 @@ def create_app(
             key_rec,
             _estimate_request_budget(body, prompt_text_est),
         )
+        fallback_info: dict[str, Any] = {"used": False, "model": None}
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
             try:
                 async with gateway_queue.acquire(priority=priority):
-                    resp = await gateway_upstream.chat_completion(upstream_payload)
+                    resp = await _call_chat_completion(gateway_upstream, upstream_payload, fallback_info)
                 usage = resp.get("usage") or {}
+                routed_logged = (
+                    f"fallback:{fallback_info['model']}"
+                    if fallback_info["used"]
+                    else route.upstream_model
+                )
                 gateway_db.record_usage(
                     key_id=key_rec.id,
                     protocol="openai_chat",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=routed_logged,
                     effort=route.effort,
                     prompt_tokens=int(usage.get("prompt_tokens") or prompt_tok_est),
                     completion_tokens=int(usage.get("completion_tokens") or 0),
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=200,
                 )
-                return JSONResponse(content=resp, headers=headers)
+                return JSONResponse(content=resp, headers=_route_headers(route, fallback_info))
             finally:
                 reservation.release()
 
@@ -396,7 +464,7 @@ def create_app(
             emitted_chars = 0
             saw_comp_usage = False
             status_code = 200
-            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
+            stream_iter = _call_stream_chat_completion(gateway_upstream, upstream_payload, fallback_info)
             try:
                 async with asyncio.timeout(config.max_stream_duration_s):
                     async for chunk in stream_iter:
@@ -431,7 +499,11 @@ def create_app(
                     key_id=key_rec.id,
                     protocol="openai_chat",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=(
+                        f"fallback:{fallback_info['model']}"
+                        if fallback_info["used"]
+                        else route.upstream_model
+                    ),
                     effort=route.effort,
                     prompt_tokens=prompt_toks,
                     completion_tokens=comp_toks,
@@ -466,6 +538,7 @@ def create_app(
             explicit_effort=str(explicit_effort) if explicit_effort else None,
             mega_think=mega_think,
             messages=probe_msgs,
+            has_tools=bool(body.get("tools")),
         )
         try:
             upstream_payload = responses_to_chat_request(
@@ -482,27 +555,32 @@ def create_app(
             key_rec,
             _estimate_request_budget(body, prompt_text_est),
         )
+        fallback_info: dict[str, Any] = {"used": False, "model": None}
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
             try:
                 async with gateway_queue.acquire(priority=key_rec.priority):
-                    oa_resp = await gateway_upstream.chat_completion(upstream_payload)
+                    oa_resp = await _call_chat_completion(gateway_upstream, upstream_payload, fallback_info)
                 out_obj = chat_to_responses_object(oa_resp, requested_model=requested_model)
                 usage = out_obj.get("usage") or {}
                 gateway_db.record_usage(
                     key_id=key_rec.id,
                     protocol="openai_responses",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=(
+                        f"fallback:{fallback_info['model']}"
+                        if fallback_info["used"]
+                        else route.upstream_model
+                    ),
                     effort=route.effort,
                     prompt_tokens=int(usage.get("input_tokens") or prompt_tok_est),
                     completion_tokens=int(usage.get("output_tokens") or 0),
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=200,
                 )
-                return JSONResponse(content=out_obj, headers=headers)
+                return JSONResponse(content=out_obj, headers=_route_headers(route, fallback_info))
             finally:
                 reservation.release()
 
@@ -515,7 +593,7 @@ def create_app(
         async def _resp_sse() -> AsyncIterator[str]:
             usage_out: dict[str, int] = {"prompt_tokens": prompt_tok_est, "completion_tokens": 0}
             status_code = 200
-            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
+            stream_iter = _call_stream_chat_completion(gateway_upstream, upstream_payload, fallback_info)
             try:
                 async with asyncio.timeout(config.max_stream_duration_s):
                     async for ev in stream_chat_to_responses(
@@ -538,7 +616,11 @@ def create_app(
                     key_id=key_rec.id,
                     protocol="openai_responses",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=(
+                        f"fallback:{fallback_info['model']}"
+                        if fallback_info["used"]
+                        else route.upstream_model
+                    ),
                     effort=route.effort,
                     prompt_tokens=usage_out["prompt_tokens"],
                     completion_tokens=usage_out["completion_tokens"],
@@ -582,6 +664,7 @@ def create_app(
             mega_think=mega_think,
             thinking_config=thinking_cfg,
             messages=body.get("messages"),
+            has_tools=bool(body.get("tools")),
         )
         upstream_payload = anthropic_to_openai_request(body, route)
         flat_for_count = flatten_anthropic_request_for_counting(body)
@@ -589,27 +672,32 @@ def create_app(
             key_rec,
             _estimate_request_budget(body, flat_for_count),
         )
+        fallback_info: dict[str, Any] = {"used": False, "model": None}
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
             try:
                 async with gateway_queue.acquire(priority=key_rec.priority):
-                    oa_resp = await gateway_upstream.chat_completion(upstream_payload)
+                    oa_resp = await _call_chat_completion(gateway_upstream, upstream_payload, fallback_info)
                 anth_resp = openai_to_anthropic_response(oa_resp, requested_model=requested_model)
                 usage = anth_resp.get("usage") or {}
                 gateway_db.record_usage(
                     key_id=key_rec.id,
                     protocol="anthropic_messages",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=(
+                        f"fallback:{fallback_info['model']}"
+                        if fallback_info["used"]
+                        else route.upstream_model
+                    ),
                     effort=route.effort,
                     prompt_tokens=int(usage.get("input_tokens") or 0),
                     completion_tokens=int(usage.get("output_tokens") or 0),
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=200,
                 )
-                return JSONResponse(content=anth_resp, headers=headers)
+                return JSONResponse(content=anth_resp, headers=_route_headers(route, fallback_info))
             finally:
                 reservation.release()
 
@@ -623,7 +711,7 @@ def create_app(
         async def _anth_sse() -> AsyncIterator[str]:
             usage_out: dict[str, int] = {"prompt_tokens": in_tok_est, "completion_tokens": 0}
             status_code = 200
-            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
+            stream_iter = _call_stream_chat_completion(gateway_upstream, upstream_payload, fallback_info)
             try:
                 async with asyncio.timeout(config.max_stream_duration_s):
                     async for ev in stream_openai_to_anthropic(
@@ -648,7 +736,11 @@ def create_app(
                     key_id=key_rec.id,
                     protocol="anthropic_messages",
                     requested_model=requested_model,
-                    routed_model=route.upstream_model,
+                    routed_model=(
+                        f"fallback:{fallback_info['model']}"
+                        if fallback_info["used"]
+                        else route.upstream_model
+                    ),
                     effort=route.effort,
                     prompt_tokens=usage_out["prompt_tokens"],
                     completion_tokens=usage_out["completion_tokens"],

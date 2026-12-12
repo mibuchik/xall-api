@@ -38,5 +38,5 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" dist/* \
             --title "XaLL API Gateway $TAG" \
-            --notes "Cross-platform Python package (Linux, Windows, macOS) under GNU AGPL-3.0-or-later. Install via \`uv tool install xall-api\` (once live on PyPI) or \`uv tool install git+https://github.com/mibuchik/xall-api.git@$TAG\`." \
+            --notes "Cross-platform Python package (Linux, Windows, macOS) under GNU AGPL-3.0-or-later. Install via \`pip install xall-api\` or \`uv tool install xall-api\`." \
             --latest || gh release upload "$TAG" dist/* --clobber

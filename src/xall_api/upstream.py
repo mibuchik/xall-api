@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,6 +17,36 @@ from xall_api.config import GatewayConfig
 
 logger = logging.getLogger("xall_api.upstream")
 _MAX_ERROR_READ_BYTES = 4096
+_LOCAL_ONLY_PAYLOAD_KEYS = frozenset(
+    {"chat_template_kwargs", "thinking_budget_tokens", "reasoning_budget_message"}
+)
+
+
+def is_valid_fallback_url(raw_url: str) -> bool:
+    """Validate optional cloud fallback URL: HTTPS public hosts or loopback only (blocks metadata/LAN plaintext)."""
+    if not raw_url:
+        return False
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower().strip("[]")
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    if parsed.scheme != "https":
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _sanitize_fallback_payload(payload: dict[str, Any], fallback_model: str) -> dict[str, Any]:
+    cleaned = {k: v for k, v in payload.items() if k not in _LOCAL_ONLY_PAYLOAD_KEYS}
+    cleaned["model"] = fallback_model
+    return cleaned
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -175,44 +207,91 @@ class UpstreamClient:
             return estimate_text_tokens(text)
         return estimate_text_tokens(text)
 
-    async def chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def fallback_configured(self) -> bool:
+        return bool(
+            self.cfg.fallback_url
+            and self.cfg.fallback_model
+            and is_valid_fallback_url(self.cfg.fallback_url)
+        )
+
+    def _fallback_endpoint(self) -> str:
+        base = self.cfg.fallback_url.rstrip("/")
+        if base.endswith("/v1/chat/completions"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/chat/completions"
+        return f"{base}/v1/chat/completions"
+
+    def _fallback_headers(self) -> dict[str, str]:
+        if self.cfg.fallback_api_key:
+            return {"Authorization": f"Bearer {self.cfg.fallback_api_key}"}
+        return {}
+
+    async def chat_completion(
+        self,
+        payload: dict[str, Any],
+        *,
+        used_fallback_out: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         url = self._model_upstream_url(payload.get("model"))
         await self.ensure_ollama_idle()
         await self.ensure_peer_upstream_idle(url)
         req_payload = {**payload, "stream": False}
+        primary_err: UpstreamError | None = None
         try:
             r = await self._client.post(
                 f"{url}/v1/chat/completions",
                 json=req_payload,
             )
-        except httpx.HTTPError as exc:
-            err_id = uuid.uuid4().hex[:10]
-            logger.warning("[ref=%s] Upstream chat_completion unreachable: %s", err_id, type(exc).__name__)
-            raise UpstreamError(
-                f"Upstream inference backend unavailable (ref={err_id}).",
-                status_code=503,
-            ) from exc
-        if r.status_code >= 400:
+            if r.status_code < 400:
+                return r.json()
             err_id = uuid.uuid4().hex[:10]
             snippet = r.text[:400].replace("\n", " ")
             logger.warning("[ref=%s] Upstream HTTP %s: %s", err_id, r.status_code, snippet)
             pub_status = 502 if r.status_code >= 500 else r.status_code
-            raise UpstreamError(
+            primary_err = UpstreamError(
                 f"Upstream inference backend error (HTTP {r.status_code}, ref={err_id}).",
                 status_code=pub_status,
             )
-        return r.json()
+        except httpx.HTTPError as exc:
+            err_id = uuid.uuid4().hex[:10]
+            logger.warning("[ref=%s] Upstream chat_completion unreachable: %s", err_id, type(exc).__name__)
+            primary_err = UpstreamError(
+                f"Upstream inference backend unavailable (ref={err_id}).",
+                status_code=503,
+            )
 
-    async def stream_chat_completion(self, payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
-        url = self._model_upstream_url(payload.get("model"))
-        await self.ensure_ollama_idle()
-        await self.ensure_peer_upstream_idle(url)
-        req_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        if primary_err.status_code in {502, 503, 504} and self.fallback_configured():
+            fb_payload = _sanitize_fallback_payload(req_payload, self.cfg.fallback_model)
+            fb_url = self._fallback_endpoint()
+            logger.warning("Primary local backend failed (%s); escalating to configured fallback model=%s", primary_err.status_code, self.cfg.fallback_model)
+            try:
+                fb_resp = await self._client.post(fb_url, json=fb_payload, headers=self._fallback_headers())
+                if fb_resp.status_code < 400:
+                    if used_fallback_out is not None:
+                        used_fallback_out["used"] = True
+                        used_fallback_out["model"] = self.cfg.fallback_model
+                    return fb_resp.json()
+                fb_err_id = uuid.uuid4().hex[:10]
+                logger.warning("[ref=%s] Fallback HTTP %s", fb_err_id, fb_resp.status_code)
+            except httpx.HTTPError as exc:
+                fb_err_id = uuid.uuid4().hex[:10]
+                logger.warning("[ref=%s] Fallback unreachable: %s", fb_err_id, type(exc).__name__)
+
+        raise primary_err
+
+    async def _iter_sse_from_endpoint(
+        self,
+        endpoint: str,
+        req_payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
         try:
             async with self._client.stream(
                 "POST",
-                f"{url}/v1/chat/completions",
+                endpoint,
                 json=req_payload,
+                headers=headers,
             ) as resp:
                 if resp.status_code >= 400:
                     err_id = uuid.uuid4().hex[:10]
@@ -247,3 +326,38 @@ class UpstreamClient:
                 f"Upstream inference stream failed (ref={err_id}).",
                 status_code=503,
             ) from exc
+
+    async def stream_chat_completion(
+        self,
+        payload: dict[str, Any],
+        *,
+        used_fallback_out: dict[str, Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        url = self._model_upstream_url(payload.get("model"))
+        await self.ensure_ollama_idle()
+        await self.ensure_peer_upstream_idle(url)
+        req_payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        emitted_any = False
+        try:
+            async for chunk in self._iter_sse_from_endpoint(f"{url}/v1/chat/completions", req_payload):
+                emitted_any = True
+                yield chunk
+            return
+        except UpstreamError as exc:
+            if emitted_any or exc.status_code not in {502, 503, 504} or not self.fallback_configured():
+                raise
+            logger.warning(
+                "Primary local stream failed before first chunk (%s); failing over to fallback model=%s",
+                exc.status_code,
+                self.cfg.fallback_model,
+            )
+            fb_payload = _sanitize_fallback_payload(req_payload, self.cfg.fallback_model)
+            if used_fallback_out is not None:
+                used_fallback_out["used"] = True
+                used_fallback_out["model"] = self.cfg.fallback_model
+            async for chunk in self._iter_sse_from_endpoint(
+                self._fallback_endpoint(),
+                fb_payload,
+                headers=self._fallback_headers(),
+            ):
+                yield chunk

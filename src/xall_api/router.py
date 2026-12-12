@@ -41,7 +41,16 @@ def normalize_upstream_reasoning_effort(raw_effort: str | None, fallback: str = 
 
 _HEAVY_HINTS_RE = re.compile(
     r"\b(architect|architecture|refactor|migration|distributed|deadlock|race condition|"
-    r"security audit|cve|root cause|multi-file|архитектур|рефакторинг|миграц|дедлок|аудит)\b",
+    r"security audit|cve|root cause|multi-file|concurrency|lock-free|formal proof|"
+    r"memory leak|performance bottleneck|system design|"
+    r"архитектур|рефакторинг|миграц|дедлок|аудит|уязвимост|многопоточ|утечк\w*\s+памят|"
+    r"проектирован|системн\w+\s+дизайн)\b",
+    re.IGNORECASE,
+)
+
+_QUICK_CHAT_HINTS_RE = re.compile(
+    r"\b(summarize|summary|translate|tldr|tl;dr|rephrase|grammar|explain briefly|"
+    r"переведи|кратко|перефразируй|резюме|объясни коротко)\b",
     re.IGNORECASE,
 )
 
@@ -98,6 +107,7 @@ def resolve_route(
     mega_think: bool = False,
     thinking_config: dict[str, Any] | None = None,
     messages: list[dict[str, Any]] | None = None,
+    has_tools: bool = False,
 ) -> RouteDecision:
     """Resolve requested model + effort/thinking knobs into an upstream xall-turbo model."""
     base_raw, hash_variant = _parse_model_variant(requested_model)
@@ -136,24 +146,36 @@ def resolve_route(
         upstream = cfg.lem_model
         default_effort = "high"
         reason = "alias_balanced_lem"
-    elif low in {"xall-auto", "auto", ""}:
+    elif low in {"xall-auto", "auto", "", "xall-auto-compact", "auto-compact", "xall-fast"}:
+        prefer_compact = cfg.auto_prefer_compact or low in {"xall-auto-compact", "auto-compact", "xall-fast"}
         total_chars, tail = _extract_prompt_stats(messages)
         budget_req = int((thinking_config or {}).get("budget_tokens") or 0)
         is_heavy = (
             mega_think
             or effort in {"mega", "ultra", "over_ultra"}
             or budget_req >= 6000
-            or total_chars >= 28_000
+            or total_chars >= 24_000
             or bool(_HEAVY_HINTS_RE.search(tail))
         )
+        is_quick_chat = (
+            not is_heavy
+            and not has_tools
+            and budget_req == 0
+            and total_chars < 1_500
+            and (low == "xall-fast" or bool(_QUICK_CHAT_HINTS_RE.search(tail)))
+        )
         if is_heavy:
-            upstream = cfg.ion_model
+            upstream = cfg.com_model if prefer_compact else cfg.ion_model
             default_effort = "high"
-            reason = "auto_heavy_ion"
+            reason = "auto_heavy_com" if prefer_compact else "auto_heavy_ion"
+        elif is_quick_chat or prefer_compact:
+            upstream = cfg.hom_model
+            default_effort = "ultra_low" if total_chars < 2000 and budget_req == 0 and not has_tools else "low"
+            reason = "auto_quick_hom" if is_quick_chat else "auto_compact_hom"
         else:
             upstream = cfg.lem_model
-            default_effort = "ultra_low" if total_chars < 2000 and budget_req == 0 else "high"
-            reason = "auto_fast_lem"
+            default_effort = "high" if (has_tools or total_chars >= 2000 or budget_req > 0) else "ultra_low"
+            reason = "auto_tools_lem" if has_tools else "auto_fast_lem"
     else:
         # Pass-through for any custom GGUF model registered directly in xall-turbo
         upstream = base_raw
@@ -200,6 +222,7 @@ def build_model_catalog(cfg: GatewayConfig, upstream_ids: list[str] | None = Non
         ("xallbi-ion", "xall-ai"),
         ("xallbi-com", "xall-ai"),
         ("xall-auto", "xall-ai"),
+        ("xall-auto-compact", "xall-ai"),
         ("claude-sonnet-4-6", "xall-ai-compat"),
         ("claude-haiku-4-5", "xall-ai-compat"),
         ("claude-opus-4-6", "xall-ai-compat"),

@@ -1,4 +1,4 @@
-"""Headless CLI for XaLL API Gateway (`xall-api init|serve|keys|stats|logs|env|doctor`)."""
+"""Headless CLI for XaLL API Gateway (`xall-api init|serve|launch|route|keys|stats|logs|env|doctor`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import argparse
 import json
 import os
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -18,6 +20,8 @@ from xall_api import __version__
 from xall_api.app import create_app
 from xall_api.config import GatewayConfig, load_config
 from xall_api.db import GatewayDB
+from xall_api.router import resolve_route
+from xall_api.upstream import is_valid_fallback_url
 
 
 def _write_secure_file(path: Path, content: str) -> None:
@@ -60,6 +64,7 @@ def _cmd_init(cfg: GatewayConfig, args: argparse.Namespace) -> int:
             "hom_model": cfg.hom_model,
             "ion_model": cfg.ion_model,
             "com_model": cfg.com_model,
+            "auto_prefer_compact": cfg.auto_prefer_compact,
             "max_concurrent": cfg.max_concurrent,
             "max_queue": cfg.max_queue,
             "queue_timeout_s": cfg.queue_timeout_s,
@@ -258,32 +263,232 @@ def _format_env_line(name: str, value: str, shell: str) -> str:
     return f"export {name}={shlex.quote(value)}"
 
 
-def _cmd_env(cfg: GatewayConfig, args: argparse.Namespace) -> int:
+def _build_env_pairs(
+    cfg: GatewayConfig,
+    target: str,
+    *,
+    key: str,
+    model: str | None = None,
+) -> list[tuple[str, str]]:
     base = f"http://{cfg.host}:{cfg.port}"
-    key = _read_personal_key(cfg, args.key)
-    shell = args.shell
-    if shell == "auto":
-        shell = "powershell" if os.name == "nt" else "posix"
-
-    if args.target == "claude-code":
-        model = args.model or "claude-sonnet-4-6"
-        pairs = [
+    if target in {"claude", "claude-code"}:
+        chosen = model or "claude-sonnet-4-6"
+        return [
             ("ANTHROPIC_BASE_URL", base),
             ("ANTHROPIC_API_KEY", key),
-            ("ANTHROPIC_MODEL", model),
+            ("ANTHROPIC_MODEL", chosen),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
             ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1"),
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "16384"),
         ]
-        for k, v in pairs:
-            print(_format_env_line(k, v, shell))
+    if target in {"opencode", "xall-code"}:
+        return [
+            ("OPENAI_BASE_URL", f"{base}/v1"),
+            ("OPENAI_API_KEY", key),
+            ("ANTHROPIC_BASE_URL", base),
+            ("ANTHROPIC_API_KEY", key),
+            ("XALL_API_URL", base),
+            ("XALL_API_KEY", key),
+        ]
+    if target == "aider":
+        return [
+            ("OPENAI_API_BASE", f"{base}/v1"),
+            ("OPENAI_API_KEY", key),
+        ]
+    if target in {"openai", "codex"}:
+        return [
+            ("OPENAI_BASE_URL", f"{base}/v1"),
+            ("OPENAI_API_KEY", key),
+        ]
+    raise ValueError(f"Unsupported target: {target}")
+
+
+def _cmd_env(cfg: GatewayConfig, args: argparse.Namespace) -> int:
+    key = _read_personal_key(cfg, args.key)
+    shell = args.shell
+    if shell == "auto":
+        shell = "powershell" if os.name == "nt" else "posix"
+    try:
+        pairs = _build_env_pairs(cfg, args.target, key=key, model=args.model)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    for k, v in pairs:
+        print(_format_env_line(k, v, shell))
+    return 0
+
+
+_LAUNCH_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude",),
+    "opencode": ("opencode", "xall"),
+    "xall-code": ("xall", "xall-code"),
+    "aider": ("aider",),
+    "codex": ("codex",),
+}
+
+
+def build_launch_spec(
+    cfg: GatewayConfig,
+    target: str,
+    *,
+    key: str,
+    model: str | None = None,
+    extra_args: list[str] | None = None,
+    executable: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build executable argv + environment overrides for `xall-api launch <target>`."""
+    candidates = _LAUNCH_CANDIDATES.get(target)
+    if not candidates:
+        raise ValueError(f"Unsupported launch target: {target}")
+
+    resolved_bin = executable
+    if not resolved_bin:
+        for cand in candidates:
+            found = shutil.which(cand)
+            if found:
+                resolved_bin = found
+                break
+    if not resolved_bin:
+        raise FileNotFoundError(
+            f"Could not find executable for '{target}' in PATH (tried: {', '.join(candidates)})."
+        )
+
+    cleaned_extra = list(extra_args or [])
+    if cleaned_extra and cleaned_extra[0] == "--":
+        cleaned_extra = cleaned_extra[1:]
+
+    argv = [resolved_bin]
+    if target == "aider" and not any(a in {"--model", "-m"} or a.startswith("--model=") for a in cleaned_extra):
+        argv.extend(["--model", f"openai/{model or 'xall-auto'}"])
+    elif target == "codex" and model and not any(a in {"--model", "-m"} or a.startswith("--model=") for a in cleaned_extra):
+        argv.extend(["--model", model])
+    argv.extend(cleaned_extra)
+
+    env_overrides = dict(_build_env_pairs(cfg, target, key=key, model=model))
+    return argv, env_overrides
+
+
+def _is_gateway_healthy(cfg: GatewayConfig, timeout: float = 1.5) -> bool:
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            r = client.get(f"http://{cfg.host}:{cfg.port}/healthz")
+            return r.status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def _cmd_launch(cfg: GatewayConfig, args: argparse.Namespace) -> int:
+    # Auto-initialize personal key when running locally without an explicit --key
+    if not args.key and not cfg.personal_key_path().exists():
+        init_ns = argparse.Namespace(force=False, rotate_key=False)
+        _cmd_init(cfg, init_ns)
+
+    key = _read_personal_key(cfg, args.key)
+    try:
+        argv, env_overrides = build_launch_spec(
+            cfg,
+            args.target,
+            key=key,
+            model=args.model,
+            extra_args=args.extra_args,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[xall-api] {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        redacted_env = {
+            k: ("<redacted>" if "KEY" in k else v)
+            for k, v in env_overrides.items()
+        }
+        print(
+            json.dumps(
+                {
+                    "target": args.target,
+                    "argv": argv,
+                    "env": redacted_env,
+                    "gateway_url": f"http://{cfg.host}:{cfg.port}",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0
-    if args.target == "openai":
-        for k, v in (("OPENAI_BASE_URL", f"{base}/v1"), ("OPENAI_API_KEY", key)):
-            print(_format_env_line(k, v, shell))
-        return 0
-    return 1
+
+    managed_server: subprocess.Popen[bytes] | None = None
+    if not _is_gateway_healthy(cfg):
+        if args.no_auto_serve or cfg.host not in {"127.0.0.1", "localhost", "::1"}:
+            print(
+                f"[xall-api] Gateway not reachable at http://{cfg.host}:{cfg.port}. "
+                "Start it with `xall-api serve` or omit --no-auto-serve.",
+                file=sys.stderr,
+            )
+            return 1
+        serve_cmd = [sys.executable, "-m", "xall_api.cli"]
+        if args.config:
+            serve_cmd.extend(["--config", str(args.config)])
+        serve_cmd.extend(["serve", "--host", cfg.host, "--port", str(cfg.port), "--log-level", "warning"])
+        print(f"[xall-api] Starting local gateway on http://{cfg.host}:{cfg.port}...", file=sys.stderr)
+        managed_server = subprocess.Popen(serve_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        ready = False
+        for _ in range(50):
+            if managed_server.poll() is not None:
+                break
+            if _is_gateway_healthy(cfg, timeout=0.5):
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            managed_server.terminate()
+            print("[xall-api] Failed to start local gateway in time.", file=sys.stderr)
+            return 1
+
+    child_env = {**os.environ, **env_overrides}
+    try:
+        proc = subprocess.run(argv, env=child_env, check=False)
+        return int(proc.returncode)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if managed_server is not None and managed_server.poll() is None:
+            managed_server.terminate()
+            try:
+                managed_server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                managed_server.kill()
+
+
+def _cmd_route(cfg: GatewayConfig, args: argparse.Namespace) -> int:
+    messages = [{"role": "user", "content": args.prompt}] if args.prompt else None
+    decision = resolve_route(
+        args.model,
+        cfg,
+        explicit_effort=args.effort,
+        mega_think=args.mega_think,
+        messages=messages,
+        has_tools=args.tools,
+    )
+    print(
+        json.dumps(
+            {
+                "requested_model": decision.requested_model,
+                "upstream_model": decision.upstream_model,
+                "effort": decision.effort,
+                "reasoning_effort": decision.reasoning_effort,
+                "thinking_budget": decision.thinking_budget,
+                "mega_think": decision.mega_think,
+                "reason": decision.reason,
+                "auto_prefer_compact": cfg.auto_prefer_compact,
+                "fallback_configured": bool(
+                    cfg.fallback_url and cfg.fallback_model and is_valid_fallback_url(cfg.fallback_url)
+                ),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 def _cmd_doctor(cfg: GatewayConfig, _args: argparse.Namespace) -> int:
@@ -375,22 +580,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--json", action="store_true")
 
     p_env = sub.add_parser("env", help="Print ready-to-eval environment exports (POSIX, PowerShell, CMD)")
-    p_env.add_argument("target", choices=["claude-code", "openai"])
+    p_env.add_argument("target", choices=["claude-code", "openai", "opencode", "xall-code", "aider", "codex"])
     p_env.add_argument("--key", default=None, help="Override API key value")
     p_env.add_argument("--model", default=None, help="Override default model (e.g. xallmi-lem, xallbi-ion, xall-auto)")
     p_env.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"], help="Shell syntax")
+
+    p_launch = sub.add_parser(
+        "launch",
+        help="Zero-config launch of Claude Code, OpenCode, XaLL Code, Aider, or Codex wired to local XaLL API",
+    )
+    p_launch.add_argument("target", choices=["claude", "opencode", "xall-code", "aider", "codex"])
+    p_launch.add_argument("--model", default=None, help="Default model alias (e.g. xall-auto, xallmi-hom, xallbi-ion)")
+    p_launch.add_argument("--key", default=None, help="Override API key value")
+    p_launch.add_argument("--no-auto-serve", action="store_true", help="Fail instead of auto-starting local gateway")
+    p_launch.add_argument("--dry-run", action="store_true", help="Print resolved command & redacted env without launching")
+
+    p_route = sub.add_parser("route", help="Explain which local model and effort xall-auto selects for a prompt")
+    p_route.add_argument("prompt", nargs="?", default="", help="Prompt text to classify")
+    p_route.add_argument("--model", default="xall-auto", help="Model alias to evaluate (default: xall-auto)")
+    p_route.add_argument("--effort", default=None, help="Explicit effort override")
+    p_route.add_argument("--mega-think", action="store_true", help="Simulate mega_think=true")
+    p_route.add_argument("--tools", action="store_true", help="Simulate tool-calling request")
 
     sub.add_parser("doctor", help="Verify gateway health, fail-closed auth, keys, and xall-turbo upstream")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough: list[str] = []
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        passthrough = raw_argv[sep + 1 :]
+        raw_argv = raw_argv[:sep]
+
+    parser = build_parser()
+    args, unknown = parser.parse_known_args(raw_argv)
+    if args.cmd != "launch" and (unknown or passthrough):
+        parser.error(f"unrecognized arguments: {' '.join([*unknown, *passthrough])}")
+    if args.cmd == "launch":
+        args.extra_args = [*unknown, *passthrough]
+
     cfg = load_config(args.config)
     if args.cmd == "init":
         return _cmd_init(cfg, args)
     if args.cmd == "serve":
         return _cmd_serve(cfg, args)
+    if args.cmd == "launch":
+        return _cmd_launch(cfg, args)
+    if args.cmd == "route":
+        return _cmd_route(cfg, args)
     if args.cmd == "keys":
         return _cmd_keys(cfg, args)
     if args.cmd == "stats":

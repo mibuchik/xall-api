@@ -32,6 +32,10 @@ class GatewayConfig:
     hom_model: str = "xallmi-hom:latest"
     ion_model: str = "xallbi-ion:latest"
     com_model: str = "xallbi-com:latest"
+    auto_prefer_compact: bool = False
+    fallback_url: str = ""
+    fallback_api_key: str = ""
+    fallback_model: str = ""
     max_concurrent: int = 1
     max_queue: int = 16
     queue_timeout_s: float = 180.0
@@ -82,9 +86,12 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
             "hom_model",
             "ion_model",
             "com_model",
+            "fallback_url",
+            "fallback_api_key",
+            "fallback_model",
         ):
             if key in raw and isinstance(raw[key], str):
-                setattr(cfg, key, raw[key])
+                setattr(cfg, key, raw[key].rstrip("/") if key.endswith("_url") else raw[key])
         for key in (
             "port",
             "max_concurrent",
@@ -101,6 +108,8 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
                 setattr(cfg, key, float(raw[key]))
         if "exclusive_vram_guard" in raw:
             cfg.exclusive_vram_guard = bool(raw["exclusive_vram_guard"])
+        if "auto_prefer_compact" in raw:
+            cfg.auto_prefer_compact = bool(raw["auto_prefer_compact"])
         if "allow_remote_media_urls" in raw:
             cfg.allow_remote_media_urls = bool(raw["allow_remote_media_urls"])
         if isinstance(raw.get("allowed_hosts"), list):
@@ -127,6 +136,14 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         cfg.ion_model = v
     if v := os.environ.get("XALL_API_COM_MODEL"):
         cfg.com_model = v
+    if v := os.environ.get("XALL_API_AUTO_PREFER_COMPACT"):
+        cfg.auto_prefer_compact = _parse_bool(v)
+    if v := os.environ.get("XALL_API_FALLBACK_URL"):
+        cfg.fallback_url = v.rstrip("/")
+    if v := os.environ.get("XALL_API_FALLBACK_API_KEY"):
+        cfg.fallback_api_key = v.strip()
+    if v := os.environ.get("XALL_API_FALLBACK_MODEL"):
+        cfg.fallback_model = v.strip()
     if v := os.environ.get("XALL_API_MAX_CONCURRENT"):
         cfg.max_concurrent = max(1, int(v))
     if v := os.environ.get("XALL_API_MAX_QUEUE"):
