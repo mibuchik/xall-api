@@ -9,9 +9,23 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from xall_api.router import RouteDecision
+from xall_api.upstream import estimate_text_tokens
 
 
-def responses_to_chat_request(body: dict[str, Any], route: RouteDecision) -> dict[str, Any]:
+def is_safe_media_url(url: str, *, allow_remote: bool = False) -> bool:
+    """Allow inline data:image/* URIs by default; only permit http(s) URLs when explicitly opted in."""
+    cleaned = url.strip().lower()
+    if cleaned.startswith("data:image/"):
+        return True
+    return bool(allow_remote and cleaned.startswith(("https://", "http://")))
+
+
+def responses_to_chat_request(
+    body: dict[str, Any],
+    route: RouteDecision,
+    *,
+    allow_remote_media: bool = False,
+) -> dict[str, Any]:
     """Translate OpenAI Responses API payload to Chat Completions payload."""
     messages: list[dict[str, Any]] = []
     instructions = body.get("instructions")
@@ -41,12 +55,27 @@ def responses_to_chat_request(body: dict[str, Any], route: RouteDecision) -> dic
             role = str(item.get("role") or "user")
             content = item.get("content")
             if isinstance(content, list):
-                text_parts = [
-                    str(c.get("text") or "")
-                    for c in content
-                    if isinstance(c, dict) and c.get("type") in {"input_text", "output_text", "text"}
-                ]
-                messages.append({"role": role, "content": "\n".join(text_parts)})
+                oa_parts: list[dict[str, Any]] = []
+                for c in content:
+                    if not isinstance(c, dict):
+                        continue
+                    ctype = c.get("type")
+                    if ctype in {"input_text", "output_text", "text"}:
+                        oa_parts.append({"type": "text", "text": str(c.get("text") or "")})
+                    elif ctype in {"input_image", "image_url"}:
+                        img_val = c.get("image_url")
+                        url = img_val.get("url") if isinstance(img_val, dict) else str(img_val or "")
+                        if url:
+                            if not is_safe_media_url(url, allow_remote=allow_remote_media):
+                                raise ValueError(
+                                    "Remote media URLs are disabled by default. "
+                                    "Use inline data:image/* URIs or enable allow_remote_media_urls."
+                                )
+                            oa_parts.append({"type": "image_url", "image_url": {"url": url}})
+                if oa_parts and all(p.get("type") == "text" for p in oa_parts):
+                    messages.append({"role": role, "content": "\n".join(p["text"] for p in oa_parts)})
+                else:
+                    messages.append({"role": role, "content": oa_parts or ""})
             else:
                 messages.append({"role": role, "content": str(content or "")})
 
@@ -150,14 +179,18 @@ async def stream_chat_to_responses(
     *,
     requested_model: str,
     usage_out: dict[str, int],
+    max_text_bytes: int = 2 * 1024 * 1024,
 ) -> AsyncIterator[str]:
-    """Convert OpenAI chat SSE stream into OpenAI Responses API SSE events."""
+    """Convert OpenAI chat SSE stream into OpenAI Responses API SSE events with bounded buffering."""
     resp_id = f"resp_{uuid.uuid4().hex[:20]}"
     msg_id = f"msg_{uuid.uuid4().hex[:20]}"
     created_at = int(time.time())
     full_text_parts: list[str] = []
-    in_tok = 0
+    buffered_bytes = 0
+    emitted_chars = 0
+    in_tok = usage_out.get("prompt_tokens", 0)
     out_tok = 0
+    saw_upstream_comp_tok = False
 
     yield _sse(
         "response.created",
@@ -188,34 +221,56 @@ async def stream_chat_to_responses(
         },
     )
 
-    async for chunk in oa_stream:
-        if isinstance(chunk.get("usage"), dict):
-            u = chunk["usage"]
-            if u.get("prompt_tokens") is not None:
-                in_tok = int(u["prompt_tokens"])
-            if u.get("completion_tokens") is not None:
-                out_tok = int(u["completion_tokens"])
-        choices = chunk.get("choices") or []
-        if not choices:
-            continue
-        delta = choices[0].get("delta") or {}
-        txt = delta.get("content")
-        if isinstance(txt, str) and txt:
-            full_text_parts.append(txt)
-            yield _sse(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": txt,
-                },
+    try:
+        async for chunk in oa_stream:
+            if isinstance(chunk.get("usage"), dict):
+                u = chunk["usage"]
+                if u.get("prompt_tokens") is not None:
+                    in_tok = int(u["prompt_tokens"])
+                    usage_out["prompt_tokens"] = in_tok
+                if u.get("completion_tokens") is not None:
+                    out_tok = int(u["completion_tokens"])
+                    saw_upstream_comp_tok = True
+                    usage_out["completion_tokens"] = out_tok
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            txt = delta.get("content")
+            if isinstance(txt, str) and txt:
+                emitted_chars += len(txt)
+                if not saw_upstream_comp_tok:
+                    usage_out["completion_tokens"] = max(
+                        usage_out.get("completion_tokens", 0),
+                        estimate_text_tokens("x" * emitted_chars),
+                    )
+                txt_bytes = len(txt.encode("utf-8"))
+                if buffered_bytes + txt_bytes <= max_text_bytes:
+                    full_text_parts.append(txt)
+                    buffered_bytes += txt_bytes
+                yield _sse(
+                    "response.output_text.delta",
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "delta": txt,
+                    },
+                )
+    finally:
+        usage_out["prompt_tokens"] = max(usage_out.get("prompt_tokens", 0), in_tok)
+        if saw_upstream_comp_tok:
+            usage_out["completion_tokens"] = out_tok
+        elif emitted_chars > 0:
+            usage_out["completion_tokens"] = max(
+                usage_out.get("completion_tokens", 0),
+                estimate_text_tokens("x" * emitted_chars),
             )
 
     full_text = "".join(full_text_parts)
-    usage_out["prompt_tokens"] = in_tok
-    usage_out["completion_tokens"] = out_tok
+    in_tok = usage_out["prompt_tokens"]
+    out_tok = usage_out["completion_tokens"]
 
     yield _sse(
         "response.output_text.done",

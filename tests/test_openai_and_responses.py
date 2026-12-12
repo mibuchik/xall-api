@@ -150,3 +150,73 @@ async def test_openai_responses_api_non_stream_and_stream(tmp_path: Path) -> Non
     assert stats["requests"] == 2
     assert stats["by_protocol"][0]["protocol"] == "openai_responses"
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_path: Path) -> None:
+    """Ensure Qwen4-incompatible efforts ('medium', 'minimal', 'max', 'off') normalize safely and Responses Vision works."""
+    db = GatewayDB(tmp_path / "qwen4.db")
+    cfg = GatewayConfig(db_path=tmp_path / "qwen4.db")
+    mock = _MockOpenAIUpstream()
+    app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
+    key, _ = db.create_key("qwen4-sdk")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        r_adv = await client.post(
+            "/v1/chat/completions",
+            json={"model": "xallbi-ion#advanced", "messages": [{"role": "user", "content": "check"}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_adv.status_code == 200
+        assert mock.last_payload is not None
+        assert mock.last_payload["reasoning_effort"] == "low"
+        assert mock.last_payload["thinking_budget_tokens"] == 1536
+
+        r_med = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "xallbi-ion",
+                "reasoning_effort": "medium",
+                "messages": [{"role": "user", "content": "check medium"}],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_med.status_code == 200
+        assert mock.last_payload["reasoning_effort"] == "high"
+
+        r_off = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "xallbi-ion",
+                "reasoning_effort": "off",
+                "messages": [{"role": "user", "content": "quick ping"}],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_off.status_code == 200
+        assert mock.last_payload["reasoning_effort"] == "none"
+        assert mock.last_payload["chat_template_kwargs"] == {"enable_thinking": False}
+
+        r_vis = await client.post(
+            "/v1/responses",
+            json={
+                "model": "xallbi-ion",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Describe screenshot"},
+                            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                        ],
+                    }
+                ],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_vis.status_code == 200
+        assert mock.last_payload["messages"][0]["content"] == [
+            {"type": "text", "text": "Describe screenshot"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+    db.close()

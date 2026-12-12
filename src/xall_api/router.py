@@ -13,12 +13,31 @@ VALID_EFFORTS = ("ultra_low", "low", "advanced", "high", "mega", "ultra", "over_
 EFFORT_TO_REASONING: dict[str, tuple[str, int | None]] = {
     "ultra_low": ("none", 0),
     "low": ("low", 512),
-    "advanced": ("medium", 1536),
+    "advanced": ("low", 1536),
     "high": ("high", 3072),
     "mega": ("high", 6144),
-    "ultra": ("xhigh", 8192),
-    "over_ultra": ("xhigh", 12288),
+    "ultra": ("xhigh", 10240),
+    "over_ultra": ("xhigh", 16384),
 }
+
+_REASONING_EFFORT_CANON: dict[str, str] = {
+    "off": "none",
+    "none": "none",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+
+
+def normalize_upstream_reasoning_effort(raw_effort: str | None, fallback: str = "high") -> str:
+    """Normalize client/OpenAI reasoning_effort values to Qwen4/Qwen3.5 safe levels ('none', 'low', 'high', 'xhigh')."""
+    if not raw_effort:
+        return _REASONING_EFFORT_CANON.get(fallback, "high")
+    norm = raw_effort.strip().lower().replace("-", "_")
+    return _REASONING_EFFORT_CANON.get(norm, _REASONING_EFFORT_CANON.get(fallback, "high"))
 
 _HEAVY_HINTS_RE = re.compile(
     r"\b(architect|architecture|refactor|migration|distributed|deadlock|race condition|"
@@ -93,10 +112,18 @@ def resolve_route(
         upstream = cfg.lem_model
         default_effort = "high" if mega_think else "ultra_low"
         reason = "explicit_lem"
+    elif low in {"xallmi-hom", "xallmi-hom:latest", "hom", "xall-hom"}:
+        upstream = cfg.hom_model
+        default_effort = "high" if mega_think else "low"
+        reason = "explicit_hom"
     elif low in {"xallbi-ion", "xallbi-ion:latest", "ion", "xall-ion"}:
         upstream = cfg.ion_model
         default_effort = "over_ultra" if mega_think else "high"
         reason = "explicit_ion"
+    elif low in {"xallbi-com", "xallbi-com:latest", "com", "xall-com"}:
+        upstream = cfg.com_model
+        default_effort = "over_ultra" if mega_think else "high"
+        reason = "explicit_com"
     elif "haiku" in low or "mini" in low or "flash" in low:
         upstream = cfg.lem_model
         default_effort = "ultra_low"
@@ -169,7 +196,9 @@ def build_model_catalog(cfg: GatewayConfig, upstream_ids: list[str] | None = Non
     """Build OpenAI `/v1/models` list exposing XaLL models and standard Claude/auto aliases."""
     entries: list[tuple[str, str]] = [
         ("xallmi-lem", "xall-ai"),
+        ("xallmi-hom", "xall-ai"),
         ("xallbi-ion", "xall-ai"),
+        ("xallbi-com", "xall-ai"),
         ("xall-auto", "xall-ai"),
         ("claude-sonnet-4-6", "xall-ai-compat"),
         ("claude-haiku-4-5", "xall-ai-compat"),

@@ -271,7 +271,7 @@ async def test_claude_code_inline_think_tag_stream_split(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_ion_ultra_low_disables_thinking_natively(tmp_path: Path) -> None:
-    """IoN (Qwen3.5-35B-A3B) on ultra_low must disable thinking natively via reasoning_effort=none & enable_thinking=False."""
+    """IoN (Qwen4-35B-A3B) on ultra_low must disable thinking natively via reasoning_effort=none & enable_thinking=False."""
     db = GatewayDB(tmp_path / "ion_ultralow.db")
     cfg = GatewayConfig(db_path=tmp_path / "ion_ultralow.db")
     mock = _MockClaudeUpstream()

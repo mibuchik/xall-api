@@ -7,7 +7,7 @@ import heapq
 import itertools
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class QueueOverloadedError(Exception):
@@ -21,7 +21,8 @@ class QueueOverloadedError(Exception):
 class _Waiter:
     priority: int
     seq: int
-    future: asyncio.Future[None]
+    future: asyncio.Future[None] = field(compare=False)
+    granted: bool = field(default=False, compare=False)
 
 
 class SlotLease:
@@ -57,29 +58,36 @@ class SingleGPUQueue:
         self.total_rejected = 0
 
     def snapshot(self) -> dict[str, int]:
-        live_queued = sum(1 for w in self._waiters if not w.future.done())
+        self._prune_dead_waiters()
         return {
             "active": self._active,
             "max_concurrent": self.max_concurrent,
-            "queued": live_queued,
+            "queued": len(self._waiters),
             "max_queue": self.max_queue,
             "total_served": self.total_served,
             "total_rejected": self.total_rejected,
         }
 
-    def _prune_waiters(self) -> None:
+    def _prune_dead_waiters(self) -> None:
+        """Drop cancelled/resolved heap entries so dead waiters cannot bloat memory or counts."""
+        if not self._waiters:
+            return
         while self._waiters and self._waiters[0].future.done():
             heapq.heappop(self._waiters)
+        if any(w.future.done() for w in self._waiters):
+            self._waiters = [w for w in self._waiters if not w.future.done()]
+            heapq.heapify(self._waiters)
 
     def _live_queued_count(self) -> int:
-        self._prune_waiters()
-        return sum(1 for w in self._waiters if not w.future.done())
+        self._prune_dead_waiters()
+        return len(self._waiters)
 
     def _release_slot(self) -> None:
-        self._prune_waiters()
+        self._prune_dead_waiters()
         while self._waiters:
             waiter = heapq.heappop(self._waiters)
             if not waiter.future.done():
+                waiter.granted = True
                 waiter.future.set_result(None)
                 return
         self._active = max(0, self._active - 1)
@@ -102,20 +110,24 @@ class SingleGPUQueue:
             try:
                 await asyncio.wait_for(fut, timeout=self.queue_timeout_s)
             except TimeoutError as exc:
-                if not fut.done():
-                    fut.cancel()
-                else:
+                if waiter.granted:
                     self._release_slot()
+                else:
+                    if not fut.done():
+                        fut.cancel()
+                    self._prune_dead_waiters()
                 self.total_rejected += 1
                 raise QueueOverloadedError(
                     f"Timed out after {self.queue_timeout_s:.1f}s waiting for GPU slot.",
                     retry_after=10,
                 ) from exc
             except asyncio.CancelledError:
-                if not fut.done():
-                    fut.cancel()
-                else:
+                if waiter.granted:
                     self._release_slot()
+                else:
+                    if not fut.done():
+                        fut.cancel()
+                    self._prune_dead_waiters()
                 raise
         self.total_served += 1
         return SlotLease(self)

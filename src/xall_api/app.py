@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,11 +14,16 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from xall_api import __version__
-from xall_api.auth import AuthError, KeyAuthenticator, RateLimitError
+from xall_api.auth import AuthError, KeyAuthenticator, QuotaReservation, RateLimitError
 from xall_api.config import GatewayConfig, load_config
 from xall_api.db import GatewayDB
 from xall_api.queue_manager import QueueOverloadedError, SingleGPUQueue
-from xall_api.router import RouteDecision, build_model_catalog, resolve_route
+from xall_api.router import (
+    RouteDecision,
+    build_model_catalog,
+    normalize_upstream_reasoning_effort,
+    resolve_route,
+)
 from xall_api.translators.anthropic import (
     anthropic_to_openai_request,
     flatten_anthropic_request_for_counting,
@@ -25,10 +32,18 @@ from xall_api.translators.anthropic import (
 )
 from xall_api.translators.responses import (
     chat_to_responses_object,
+    is_safe_media_url,
     responses_to_chat_request,
     stream_chat_to_responses,
 )
-from xall_api.upstream import UpstreamClient, UpstreamError
+from xall_api.upstream import UpstreamClient, UpstreamError, estimate_text_tokens
+
+
+class RequestValidationError(Exception):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
 
 
 def _is_anthropic_path(path: str) -> bool:
@@ -56,6 +71,113 @@ def _route_headers(route: RouteDecision) -> dict[str, str]:
         "X-XaLL-Effort": route.effort,
         "X-XaLL-Route-Reason": route.reason,
     }
+
+
+async def _read_bounded_json(request: Request, max_bytes: int) -> dict[str, Any]:
+    """Read and parse a JSON object body while strictly enforcing max_bytes before decoding."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise RequestValidationError(
+                    f"Request body exceeds maximum allowed size ({max_bytes} bytes).",
+                    status_code=413,
+                )
+        except ValueError:
+            pass
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise RequestValidationError(
+                f"Request body exceeds maximum allowed size ({max_bytes} bytes).",
+                status_code=413,
+            )
+        buf.extend(chunk)
+
+    try:
+        parsed = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RequestValidationError("Request body must be valid UTF-8 JSON.", status_code=400) from exc
+    if not isinstance(parsed, dict):
+        raise RequestValidationError("Request body must be a JSON object.", status_code=400)
+    return parsed
+
+
+def _validate_media_urls_in_messages(messages: Any, *, allow_remote: bool) -> None:
+    """Reject remote image URLs by default so multimodal backends cannot be abused for SSRF."""
+    if not isinstance(messages, list):
+        return
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype in {"image_url", "input_image"}:
+                img = part.get("image_url")
+                url = img.get("url") if isinstance(img, dict) else str(img or "")
+                if url and not is_safe_media_url(url, allow_remote=allow_remote):
+                    raise RequestValidationError(
+                        "Remote media URLs are disabled by default. "
+                        "Use inline data:image/* URIs or enable allow_remote_media_urls.",
+                        status_code=400,
+                    )
+            elif ptype == "image" and isinstance(part.get("source"), dict):
+                src = part["source"]
+                if src.get("type") == "url":
+                    url = str(src.get("url") or "")
+                    if url and not is_safe_media_url(url, allow_remote=allow_remote):
+                        raise RequestValidationError(
+                            "Remote image URLs are disabled by default. "
+                            "Use base64 image sources or enable allow_remote_media_urls.",
+                            status_code=400,
+                        )
+
+
+def _estimate_request_budget(body: dict[str, Any], raw_prompt_text: str) -> int:
+    prompt_est = max(1, estimate_text_tokens(raw_prompt_text)) if raw_prompt_text else 64
+    raw_max = body.get("max_tokens") or body.get("max_output_tokens") or body.get("max_completion_tokens")
+    try:
+        out_est = max(1, min(int(raw_max), 16_384)) if raw_max is not None else 1024
+    except (TypeError, ValueError):
+        out_est = 1024
+    return prompt_est + out_est
+
+
+def _flatten_chat_messages_for_estimate(messages: Any) -> str:
+    if not isinstance(messages, list):
+        return ""
+    parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for p in content:
+                if isinstance(p, dict) and p.get("type") in {"text", "input_text"}:
+                    parts.append(str(p.get("text") or ""))
+    return "\n".join(parts)
+
+
+logger = logging.getLogger("xall_api.app")
+
+
+async def _close_async_iter(it: AsyncIterator[Any]) -> None:
+    aclose = getattr(it, "aclose", None)
+    if callable(aclose):
+        try:
+            await aclose()
+        except (RuntimeError, OSError) as exc:
+            logger.debug("Ignoring stream close error: %s", exc)
 
 
 def create_app(
@@ -101,6 +223,20 @@ def create_app(
     app.state.upstream = gateway_upstream
     app.state.queue = gateway_queue
 
+    @app.middleware("http")
+    async def _host_guard(request: Request, call_next: Any) -> Any:
+        if config.allowed_hosts:
+            raw_host = (request.headers.get("host") or "").strip().lower()
+            host_only = raw_host.split(":", 1)[0] if not raw_host.startswith("[") else raw_host.split("]", 1)[0] + "]"
+            if host_only and host_only not in config.allowed_hosts and raw_host not in config.allowed_hosts:
+                return _error_response(
+                    request,
+                    status_code=400,
+                    message="Host header is not allowed.",
+                    err_type="invalid_request_error",
+                )
+        return await call_next(request)
+
     @app.exception_handler(AuthError)
     async def _handle_auth(request: Request, exc: AuthError) -> JSONResponse:
         return _error_response(
@@ -108,6 +244,15 @@ def create_app(
             status_code=exc.status_code,
             message=exc.message,
             err_type="authentication_error",
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return _error_response(
+            request,
+            status_code=exc.status_code,
+            message=exc.message,
+            err_type="invalid_request_error",
         )
 
     @app.exception_handler(RateLimitError)
@@ -145,7 +290,7 @@ def create_app(
 
     @app.get("/v1/status")
     async def status(request: Request) -> dict[str, Any]:
-        authenticator.authenticate(request, consume_rpm=False)
+        authenticator.authenticate(request, consume_rpm=True, check_quota=False)
         up = await gateway_upstream.health()
         return {
             "version": __version__,
@@ -155,7 +300,7 @@ def create_app(
 
     @app.get("/v1/models")
     async def list_models(request: Request) -> dict[str, Any]:
-        authenticator.authenticate(request, consume_rpm=False)
+        authenticator.authenticate(request, consume_rpm=True, check_quota=False)
         upstream_ids = await gateway_upstream.list_upstream_models()
         return {"object": "list", "data": build_model_catalog(config, upstream_ids)}
 
@@ -166,12 +311,15 @@ def create_app(
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Any:
         key_rec = authenticator.authenticate(request)
-        body = await request.json()
+        body = await _read_bounded_json(request, config.max_request_body_bytes)
+        _validate_media_urls_in_messages(body.get("messages"), allow_remote=config.allow_remote_media_urls)
+
         requested_model = str(body.get("model") or "xall-auto")
         explicit_effort = body.pop("effort", None)
         mega_think = bool(body.pop("mega_think", False))
-        priority_override = body.pop("xall_priority", None)
-        priority = int(priority_override) if priority_override is not None else key_rec.priority
+        # Always ignore client-supplied priority hints; derive priority strictly from trusted key policy.
+        body.pop("xall_priority", None)
+        priority = key_rec.priority
         is_stream = bool(body.get("stream", False))
 
         route = resolve_route(
@@ -181,12 +329,16 @@ def create_app(
             mega_think=mega_think,
             messages=body.get("messages"),
         )
+        eff_norm = normalize_upstream_reasoning_effort(
+            str(body["reasoning_effort"]) if body.get("reasoning_effort") else None,
+            fallback=route.reasoning_effort,
+        )
         upstream_payload = {
             **body,
             "model": route.upstream_model,
-            "reasoning_effort": body.get("reasoning_effort") or route.reasoning_effort,
+            "reasoning_effort": eff_norm,
         }
-        if route.reasoning_effort == "none":
+        if eff_norm == "none":
             existing_kwargs = upstream_payload.get("chat_template_kwargs")
             merged_kwargs = dict(existing_kwargs) if isinstance(existing_kwargs, dict) else {}
             merged_kwargs.setdefault("enable_thinking", False)
@@ -203,47 +355,78 @@ def create_app(
                 "I have to give the solution based on the thinking directly now.\n",
             )
 
+        prompt_text_est = _flatten_chat_messages_for_estimate(body.get("messages"))
+        prompt_tok_est = estimate_text_tokens(prompt_text_est) if prompt_text_est else 0
+        reservation: QuotaReservation = authenticator.reserve_tokens(
+            key_rec,
+            _estimate_request_budget(body, prompt_text_est),
+        )
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
-            async with gateway_queue.acquire(priority=priority):
-                resp = await gateway_upstream.chat_completion(upstream_payload)
-            usage = resp.get("usage") or {}
-            gateway_db.record_usage(
-                key_id=key_rec.id,
-                protocol="openai_chat",
-                requested_model=requested_model,
-                routed_model=route.upstream_model,
-                effort=route.effort,
-                prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                completion_tokens=int(usage.get("completion_tokens") or 0),
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                status_code=200,
-            )
-            return JSONResponse(content=resp, headers=headers)
+            try:
+                async with gateway_queue.acquire(priority=priority):
+                    resp = await gateway_upstream.chat_completion(upstream_payload)
+                usage = resp.get("usage") or {}
+                gateway_db.record_usage(
+                    key_id=key_rec.id,
+                    protocol="openai_chat",
+                    requested_model=requested_model,
+                    routed_model=route.upstream_model,
+                    effort=route.effort,
+                    prompt_tokens=int(usage.get("prompt_tokens") or prompt_tok_est),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status_code=200,
+                )
+                return JSONResponse(content=resp, headers=headers)
+            finally:
+                reservation.release()
 
-        lease = await gateway_queue.acquire_lease(priority=priority)
+        try:
+            lease = await gateway_queue.acquire_lease(priority=priority)
+        except BaseException:
+            reservation.release()
+            raise
 
         async def _sse_gen() -> AsyncIterator[str]:
-            prompt_toks = 0
+            prompt_toks = prompt_tok_est
             comp_toks = 0
+            emitted_chars = 0
+            saw_comp_usage = False
             status_code = 200
+            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
             try:
-                async for chunk in gateway_upstream.stream_chat_completion(upstream_payload):
-                    if isinstance(chunk.get("usage"), dict):
-                        u = chunk["usage"]
-                        if u.get("prompt_tokens") is not None:
-                            prompt_toks = int(u["prompt_tokens"])
-                        if u.get("completion_tokens") is not None:
-                            comp_toks = int(u["completion_tokens"])
-                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-                yield "data: [DONE]\n\n"
+                async with asyncio.timeout(config.max_stream_duration_s):
+                    async for chunk in stream_iter:
+                        if isinstance(chunk.get("usage"), dict):
+                            u = chunk["usage"]
+                            if u.get("prompt_tokens") is not None:
+                                prompt_toks = int(u["prompt_tokens"])
+                            if u.get("completion_tokens") is not None:
+                                comp_toks = int(u["completion_tokens"])
+                                saw_comp_usage = True
+                        choices = chunk.get("choices") or []
+                        if choices and isinstance(choices[0], dict):
+                            delta = choices[0].get("delta") or {}
+                            for fld in ("content", "reasoning_content"):
+                                v = delta.get(fld)
+                                if isinstance(v, str):
+                                    emitted_chars += len(v)
+                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                    yield "data: [DONE]\n\n"
+            except TimeoutError:
+                status_code = 504
+                yield f"data: {json.dumps({'error': {'message': 'Stream exceeded maximum duration.', 'type': 'api_error'}})}\n\n"
             except UpstreamError as exc:
                 status_code = exc.status_code
                 yield f"data: {json.dumps({'error': {'message': exc.message, 'type': 'api_error'}})}\n\n"
             finally:
+                await _close_async_iter(stream_iter)
                 lease.release()
+                if not saw_comp_usage and emitted_chars > 0:
+                    comp_toks = estimate_text_tokens("x" * emitted_chars)
                 gateway_db.record_usage(
                     key_id=key_rec.id,
                     protocol="openai_chat",
@@ -255,6 +438,7 @@ def create_app(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=status_code,
                 )
+                reservation.release()
 
         return StreamingResponse(_sse_gen(), media_type="text/event-stream", headers=headers)
 
@@ -265,7 +449,7 @@ def create_app(
     @app.post("/v1/responses")
     async def responses_api(request: Request) -> Any:
         key_rec = authenticator.authenticate(request)
-        body = await request.json()
+        body = await _read_bounded_json(request, config.max_request_body_bytes)
         requested_model = str(body.get("model") or "xall-auto")
         reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
         explicit_effort = body.get("effort") or reasoning_obj.get("effort")
@@ -283,44 +467,72 @@ def create_app(
             mega_think=mega_think,
             messages=probe_msgs,
         )
-        upstream_payload = responses_to_chat_request(body, route)
+        try:
+            upstream_payload = responses_to_chat_request(
+                body,
+                route,
+                allow_remote_media=config.allow_remote_media_urls,
+            )
+        except ValueError as exc:
+            raise RequestValidationError(str(exc), status_code=400) from exc
+
+        prompt_text_est = _flatten_chat_messages_for_estimate(upstream_payload.get("messages"))
+        prompt_tok_est = estimate_text_tokens(prompt_text_est) if prompt_text_est else 0
+        reservation = authenticator.reserve_tokens(
+            key_rec,
+            _estimate_request_budget(body, prompt_text_est),
+        )
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
-            async with gateway_queue.acquire(priority=key_rec.priority):
-                oa_resp = await gateway_upstream.chat_completion(upstream_payload)
-            out_obj = chat_to_responses_object(oa_resp, requested_model=requested_model)
-            usage = out_obj.get("usage") or {}
-            gateway_db.record_usage(
-                key_id=key_rec.id,
-                protocol="openai_responses",
-                requested_model=requested_model,
-                routed_model=route.upstream_model,
-                effort=route.effort,
-                prompt_tokens=int(usage.get("input_tokens") or 0),
-                completion_tokens=int(usage.get("output_tokens") or 0),
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                status_code=200,
-            )
-            return JSONResponse(content=out_obj, headers=headers)
+            try:
+                async with gateway_queue.acquire(priority=key_rec.priority):
+                    oa_resp = await gateway_upstream.chat_completion(upstream_payload)
+                out_obj = chat_to_responses_object(oa_resp, requested_model=requested_model)
+                usage = out_obj.get("usage") or {}
+                gateway_db.record_usage(
+                    key_id=key_rec.id,
+                    protocol="openai_responses",
+                    requested_model=requested_model,
+                    routed_model=route.upstream_model,
+                    effort=route.effort,
+                    prompt_tokens=int(usage.get("input_tokens") or prompt_tok_est),
+                    completion_tokens=int(usage.get("output_tokens") or 0),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status_code=200,
+                )
+                return JSONResponse(content=out_obj, headers=headers)
+            finally:
+                reservation.release()
 
-        lease = await gateway_queue.acquire_lease(priority=key_rec.priority)
+        try:
+            lease = await gateway_queue.acquire_lease(priority=key_rec.priority)
+        except BaseException:
+            reservation.release()
+            raise
 
         async def _resp_sse() -> AsyncIterator[str]:
-            usage_out: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+            usage_out: dict[str, int] = {"prompt_tokens": prompt_tok_est, "completion_tokens": 0}
             status_code = 200
+            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
             try:
-                async for ev in stream_chat_to_responses(
-                    gateway_upstream.stream_chat_completion(upstream_payload),
-                    requested_model=requested_model,
-                    usage_out=usage_out,
-                ):
-                    yield ev
+                async with asyncio.timeout(config.max_stream_duration_s):
+                    async for ev in stream_chat_to_responses(
+                        stream_iter,
+                        requested_model=requested_model,
+                        usage_out=usage_out,
+                        max_text_bytes=config.max_response_text_bytes,
+                    ):
+                        yield ev
+            except TimeoutError:
+                status_code = 504
+                yield f"event: error\ndata: {json.dumps({'type': 'error', 'message': 'Stream exceeded maximum duration.'})}\n\n"
             except UpstreamError as exc:
                 status_code = exc.status_code
                 yield f"event: error\ndata: {json.dumps({'type': 'error', 'message': exc.message})}\n\n"
             finally:
+                await _close_async_iter(stream_iter)
                 lease.release()
                 gateway_db.record_usage(
                     key_id=key_rec.id,
@@ -333,6 +545,7 @@ def create_app(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=status_code,
                 )
+                reservation.release()
 
         return StreamingResponse(_resp_sse(), media_type="text/event-stream", headers=headers)
 
@@ -342,8 +555,8 @@ def create_app(
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request) -> JSONResponse:
-        authenticator.authenticate(request, consume_rpm=False)
-        body = await request.json()
+        authenticator.authenticate(request, consume_rpm=True, check_quota=False)
+        body = await _read_bounded_json(request, config.max_request_body_bytes)
         requested_model = str(body.get("model") or "xall-auto")
         route = resolve_route(requested_model, config, messages=body.get("messages"))
         flat = flatten_anthropic_request_for_counting(body)
@@ -353,7 +566,9 @@ def create_app(
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request) -> Any:
         key_rec = authenticator.authenticate(request)
-        body = await request.json()
+        body = await _read_bounded_json(request, config.max_request_body_bytes)
+        _validate_media_urls_in_messages(body.get("messages"), allow_remote=config.allow_remote_media_urls)
+
         requested_model = str(body.get("model") or "xall-auto")
         explicit_effort = body.get("effort")
         mega_think = bool(body.get("mega_think", False))
@@ -369,47 +584,65 @@ def create_app(
             messages=body.get("messages"),
         )
         upstream_payload = anthropic_to_openai_request(body, route)
+        flat_for_count = flatten_anthropic_request_for_counting(body)
+        reservation = authenticator.reserve_tokens(
+            key_rec,
+            _estimate_request_budget(body, flat_for_count),
+        )
         headers = _route_headers(route)
         t0 = time.monotonic()
 
         if not is_stream:
-            async with gateway_queue.acquire(priority=key_rec.priority):
-                oa_resp = await gateway_upstream.chat_completion(upstream_payload)
-            anth_resp = openai_to_anthropic_response(oa_resp, requested_model=requested_model)
-            usage = anth_resp.get("usage") or {}
-            gateway_db.record_usage(
-                key_id=key_rec.id,
-                protocol="anthropic_messages",
-                requested_model=requested_model,
-                routed_model=route.upstream_model,
-                effort=route.effort,
-                prompt_tokens=int(usage.get("input_tokens") or 0),
-                completion_tokens=int(usage.get("output_tokens") or 0),
-                latency_ms=int((time.monotonic() - t0) * 1000),
-                status_code=200,
-            )
-            return JSONResponse(content=anth_resp, headers=headers)
+            try:
+                async with gateway_queue.acquire(priority=key_rec.priority):
+                    oa_resp = await gateway_upstream.chat_completion(upstream_payload)
+                anth_resp = openai_to_anthropic_response(oa_resp, requested_model=requested_model)
+                usage = anth_resp.get("usage") or {}
+                gateway_db.record_usage(
+                    key_id=key_rec.id,
+                    protocol="anthropic_messages",
+                    requested_model=requested_model,
+                    routed_model=route.upstream_model,
+                    effort=route.effort,
+                    prompt_tokens=int(usage.get("input_tokens") or 0),
+                    completion_tokens=int(usage.get("output_tokens") or 0),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status_code=200,
+                )
+                return JSONResponse(content=anth_resp, headers=headers)
+            finally:
+                reservation.release()
 
-        flat_for_count = flatten_anthropic_request_for_counting(body)
-        in_tok_est = await gateway_upstream.tokenize_count(flat_for_count, model=route.upstream_model)
-        lease = await gateway_queue.acquire_lease(priority=key_rec.priority)
+        try:
+            in_tok_est = await gateway_upstream.tokenize_count(flat_for_count, model=route.upstream_model)
+            lease = await gateway_queue.acquire_lease(priority=key_rec.priority)
+        except BaseException:
+            reservation.release()
+            raise
 
         async def _anth_sse() -> AsyncIterator[str]:
             usage_out: dict[str, int] = {"prompt_tokens": in_tok_est, "completion_tokens": 0}
             status_code = 200
+            stream_iter = gateway_upstream.stream_chat_completion(upstream_payload)
             try:
-                async for ev in stream_openai_to_anthropic(
-                    gateway_upstream.stream_chat_completion(upstream_payload),
-                    requested_model=requested_model,
-                    input_tokens_est=in_tok_est,
-                    usage_out=usage_out,
-                ):
-                    yield ev
+                async with asyncio.timeout(config.max_stream_duration_s):
+                    async for ev in stream_openai_to_anthropic(
+                        stream_iter,
+                        requested_model=requested_model,
+                        input_tokens_est=in_tok_est,
+                        usage_out=usage_out,
+                    ):
+                        yield ev
+            except TimeoutError:
+                status_code = 504
+                err_ev = {"type": "error", "error": {"type": "api_error", "message": "Stream exceeded maximum duration."}}
+                yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
             except UpstreamError as exc:
                 status_code = exc.status_code
                 err_ev = {"type": "error", "error": {"type": "api_error", "message": exc.message}}
                 yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
             finally:
+                await _close_async_iter(stream_iter)
                 lease.release()
                 gateway_db.record_usage(
                     key_id=key_rec.id,
@@ -422,6 +655,7 @@ def create_app(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status_code=status_code,
                 )
+                reservation.release()
 
         return StreamingResponse(_anth_sse(), media_type="text/event-stream", headers=headers)
 

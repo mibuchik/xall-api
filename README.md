@@ -8,38 +8,60 @@
 
 # XaLL API Gateway (`xall-api`)
 
-Headless local API gateway for `XaLLmi LeM` (9B) and `XaLLbi IoN` (35B-A3B), sitting in front of `xall-turbo` (`127.0.0.1:11435`).
+Headless local-first API gateway for the four-model **XaLL AI** lineup — [`XaLLmi LeM`](https://huggingface.co/Xall-AI/XaLLmi-LeM-9B-GGUF) (9B Full), [`XaLLmi HoM`](https://huggingface.co/Xall-AI/XaLLmi-HoM-9B-GGUF) (9B Compact), [`XaLLbi IoN`](https://huggingface.co/Xall-AI/XaLLbi-IoN-GGUF) (35B-A3B Full MoE), and [`XaLLbi CoM`](https://huggingface.co/Xall-AI/XaLLbi-CoM-GGUF) (35B-A3B Compact MoE) — sitting in front of local `llama-server` routers (`127.0.0.1:11435` and optional secondary MoE router `XALL_API_ION_UPSTREAM_URL`).
 
 ## Protocols
 
 One port (`127.0.0.1:8787`) serves three API formats:
 
-- OpenAI Chat Completions (`POST /v1/chat/completions`, `GET /v1/models`)
-- OpenAI Responses API (`POST /v1/responses`)
-- Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
+- **OpenAI Chat Completions** (`POST /v1/chat/completions`, `GET /v1/models`)
+- **OpenAI Responses API** (`POST /v1/responses`)
+- **Anthropic Messages API** (`POST /v1/messages`, `POST /v1/messages/count_tokens`)
 
 The Anthropic translator handles SSE streaming (`thinking`, `text`, `tool_use`, `tool_result`) for Claude Code and strips dynamic `x-anthropic-billing-header` lines from system prompts so `llama-server` keeps its KV prefix cache intact across turns.
 
-Requests can target `xallmi-lem`, `xallbi-ion`, `xall-auto`, effort suffixes (`#ultra_low` through `#over_ultra`), or Claude model aliases. By default, Haiku aliases route to fast `LeM`, Sonnet aliases route to high-effort `LeM`, and Opus aliases route to high-effort `IoN`.
+Requests can target `xallmi-lem`, `xallmi-hom`, `xallbi-ion`, `xallbi-com`, `xall-auto`, effort suffixes (`#ultra_low` through `#over_ultra`), or Claude model aliases. By default, Haiku aliases route to fast `LeM`, Sonnet aliases route to high-effort `LeM`, and Opus aliases route to high-effort `IoN`.
 
-## Security and queueing
+## Security, queueing, and quotas
 
-The server binds to `127.0.0.1:8787` by default and rejects every API route without a valid `xall_sk_...` key passed in `Authorization: Bearer` or `x-api-key`. Keys are stored in SQLite (`0600`) as SHA-256 hashes only, with per-key RPM limits and 24-hour token quotas.
+- **Fail-closed auth:** Binds to `127.0.0.1:8787` by default and rejects every `/v1/*` route without a valid `xall_sk_...` key (`Authorization: Bearer` or `x-api-key`). Duplicate or conflicting credential headers are rejected. Keys are stored in SQLite (`0600`, created atomically) as SHA-256 hashes only (`hmac.compare_digest`).
+- **Single-GPU fair queue:** Caps active inference slots (`max_concurrent=1`), queues bursts by key policy priority (ignoring client-supplied priority hints), guarantees slot ownership across timeouts/cancellations, closes upstream streams on client disconnect, and returns protocol-matching `429` responses with `Retry-After` when overloaded.
+- **Hardened admission & bounds:** Enforces per-key RPM across all upstream-calling routes (including `/v1/models`, `/v1/status`, and `/v1/messages/count_tokens`), atomic in-flight daily token quota reservations with partial stream accounting, bounded request body size (`8 MiB` default), total SSE stream duration deadlines, redacted upstream error messages with correlation IDs, disabled upstream redirects/proxy env inheritance, and default rejection of remote media URLs (`data:image/*` allowed).
+- **Single-worker design:** RPM windows and in-flight quota reservations live in process memory; always run a single worker process per GPU.
 
-Because a single consumer GPU cannot safely run many parallel generations at once, the gateway caps active inference slots (`max_concurrent=1` by default), queues extra requests by priority, holds the slot for the full duration of SSE streams, and returns protocol-matching `429` responses with `Retry-After` when the queue fills up.
+## Install from source
+
+Requires Python 3.12+ and a local `llama-server` / `xall-turbo` backend.
+
+```bash
+git clone https://github.com/mibuchik/xall-api.git
+cd xall-api
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+```
+
+Or install as a standalone CLI tool with `uv`:
+
+```bash
+uv tool install .
+```
 
 ## Quick start
 
 ```bash
-# Initialize config, SQLite DB, and a personal local API key
+# Initialize config, 0600 SQLite DB, and a personal local API key
 xall-api init
 
-# Start the gateway (or run it through the systemd user service)
+# Start the gateway (or install systemd/xall-api.service as a user unit)
 xall-api serve
 
-# Check health, fail-closed auth, and upstream xall-turbo reachability
+# Verify health, fail-closed 401 auth, and upstream reachability
 xall-api doctor
 ```
+
+Copy [`.env.example`](.env.example) if you prefer overriding `~/.config/xall-api/config.json` through environment variables.
 
 ## Claude Code
 
@@ -60,10 +82,18 @@ eval "$(xall-api env openai)"
 xall-api keys create vscode --rpm 60 --daily-tokens 2000000
 xall-api keys list
 xall-api keys revoke vscode
+xall-api init --rotate-key        # revokes previous personal-local key and writes a fresh 0600 key
 xall-api stats --hours 24
 xall-api logs --limit 20
 ```
 
-## Remote access
+## Network exposure & AGPL §13 notice
 
-Keep `xall-api` bound to `127.0.0.1:8787` and expose it over Tailscale Serve or `cloudflared` if you need access from other devices. Key verification, rate limits, and token quotas still apply to every tunneled request.
+Keep `xall-api` bound to `127.0.0.1:8787` for single-machine use. If you expose it across private devices (for example behind a TLS reverse proxy or Tailscale Serve), configure `XALL_API_ALLOWED_HOSTS`, enforce per-key quotas, and restrict egress from your inference backend.
+
+## License
+
+`xall-api` is licensed under the **GNU Affero General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
+
+- **Network deployments (§13):** If you modify `xall-api` and make it accessible to users over a network, you must offer those users access to the Corresponding Source of your modified version under GNU AGPL-3.0.
+- **Model weights & runtime:** Open-weight XaLL AI GGUF models published on [Hugging Face (`Xall-AI`)](https://huggingface.co/Xall-AI) are distributed separately under **Apache License 2.0**; `llama.cpp` / `llama-server` is an independent external runtime under its own license.

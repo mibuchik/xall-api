@@ -4,10 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xall-api"
-version = "0.1.0"
-description = "Headless local-first API Gateway for XaLL AI (OpenAI Chat, OpenAI Responses, Anthropic Messages / Claude Code, single-GPU fair queue, virtual keys & quotas)"
+version = "0.2.0"
+description = "Headless local-first API Gateway for XaLL AI (XaLLmi LeM/HoM & XaLLbi IoN/CoM; OpenAI Chat, OpenAI Responses, Anthropic Messages / Claude Code, single-GPU fair queue, fail-closed virtual keys & quotas)"
 readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "XaLL AI" }]
 requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Framework :: FastAPI",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/mibuchik/xall-api"
+Issues = "https://github.com/mibuchik/xall-api/issues"
+Models = "https://huggingface.co/Xall-AI"
 dependencies = [
     "fastapi>=0.115.0",
     "httpx>=0.27.0",

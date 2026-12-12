@@ -26,13 +26,21 @@ class GatewayConfig:
     host: str = "127.0.0.1"
     port: int = 8787
     upstream_url: str = "http://127.0.0.1:11435"
+    ion_upstream_url: str = ""
     ollama_url: str = "http://127.0.0.1:11434"
     lem_model: str = "xallmi-lem:latest"
+    hom_model: str = "xallmi-hom:latest"
     ion_model: str = "xallbi-ion:latest"
+    com_model: str = "xallbi-com:latest"
     max_concurrent: int = 1
     max_queue: int = 16
     queue_timeout_s: float = 180.0
     request_timeout_s: float = 600.0
+    max_stream_duration_s: float = 1800.0
+    max_request_body_bytes: int = 8 * 1024 * 1024
+    max_response_text_bytes: int = 2 * 1024 * 1024
+    allow_remote_media_urls: bool = False
+    allowed_hosts: tuple[str, ...] = ()
     default_rpm_limit: int = 60
     default_daily_token_limit: int = 2_000_000
     exclusive_vram_guard: bool = True
@@ -68,20 +76,35 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         for key in (
             "host",
             "upstream_url",
+            "ion_upstream_url",
             "ollama_url",
             "lem_model",
+            "hom_model",
             "ion_model",
+            "com_model",
         ):
             if key in raw and isinstance(raw[key], str):
                 setattr(cfg, key, raw[key])
-        for key in ("port", "max_concurrent", "max_queue", "default_rpm_limit", "default_daily_token_limit"):
+        for key in (
+            "port",
+            "max_concurrent",
+            "max_queue",
+            "max_request_body_bytes",
+            "max_response_text_bytes",
+            "default_rpm_limit",
+            "default_daily_token_limit",
+        ):
             if key in raw:
                 setattr(cfg, key, int(raw[key]))
-        for key in ("queue_timeout_s", "request_timeout_s"):
+        for key in ("queue_timeout_s", "request_timeout_s", "max_stream_duration_s"):
             if key in raw:
                 setattr(cfg, key, float(raw[key]))
         if "exclusive_vram_guard" in raw:
             cfg.exclusive_vram_guard = bool(raw["exclusive_vram_guard"])
+        if "allow_remote_media_urls" in raw:
+            cfg.allow_remote_media_urls = bool(raw["allow_remote_media_urls"])
+        if isinstance(raw.get("allowed_hosts"), list):
+            cfg.allowed_hosts = tuple(str(h).strip().lower() for h in raw["allowed_hosts"] if str(h).strip())
         if raw.get("db_path"):
             cfg.db_path = Path(str(raw["db_path"]))
 
@@ -92,12 +115,18 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         cfg.port = int(v)
     if v := os.environ.get("XALL_API_UPSTREAM_URL"):
         cfg.upstream_url = v.rstrip("/")
+    if v := os.environ.get("XALL_API_ION_UPSTREAM_URL"):
+        cfg.ion_upstream_url = v.rstrip("/")
     if v := os.environ.get("XALL_API_OLLAMA_URL"):
         cfg.ollama_url = v.rstrip("/")
     if v := os.environ.get("XALL_API_LEM_MODEL"):
         cfg.lem_model = v
+    if v := os.environ.get("XALL_API_HOM_MODEL"):
+        cfg.hom_model = v
     if v := os.environ.get("XALL_API_ION_MODEL"):
         cfg.ion_model = v
+    if v := os.environ.get("XALL_API_COM_MODEL"):
+        cfg.com_model = v
     if v := os.environ.get("XALL_API_MAX_CONCURRENT"):
         cfg.max_concurrent = max(1, int(v))
     if v := os.environ.get("XALL_API_MAX_QUEUE"):
@@ -106,6 +135,16 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         cfg.queue_timeout_s = max(1.0, float(v))
     if v := os.environ.get("XALL_API_REQUEST_TIMEOUT"):
         cfg.request_timeout_s = max(5.0, float(v))
+    if v := os.environ.get("XALL_API_MAX_STREAM_DURATION"):
+        cfg.max_stream_duration_s = max(10.0, float(v))
+    if v := os.environ.get("XALL_API_MAX_BODY_BYTES"):
+        cfg.max_request_body_bytes = max(1024, int(v))
+    if v := os.environ.get("XALL_API_MAX_RESPONSE_TEXT_BYTES"):
+        cfg.max_response_text_bytes = max(4096, int(v))
+    if v := os.environ.get("XALL_API_ALLOW_REMOTE_MEDIA"):
+        cfg.allow_remote_media_urls = _parse_bool(v)
+    if v := os.environ.get("XALL_API_ALLOWED_HOSTS"):
+        cfg.allowed_hosts = tuple(h.strip().lower() for h in v.split(",") if h.strip())
     if v := os.environ.get("XALL_API_EXCLUSIVE_VRAM"):
         cfg.exclusive_vram_guard = _parse_bool(v)
     if v := os.environ.get("XALL_API_DB_PATH"):

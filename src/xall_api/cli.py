@@ -21,34 +21,49 @@ from xall_api.db import GatewayDB
 
 
 def _write_secure_file(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked file: {path}")
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
     try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    path.write_text(content, encoding="utf-8")
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _cmd_init(cfg: GatewayConfig, args: argparse.Namespace) -> int:
-    cfg.config_dir.mkdir(parents=True, exist_ok=True)
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    cfg.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(cfg.config_dir, 0o700)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(cfg.data_dir, 0o700)
     cfg_file = cfg.config_file_path()
     if not cfg_file.exists() or args.force:
         payload = {
             "host": cfg.host,
             "port": cfg.port,
             "upstream_url": cfg.upstream_url,
+            "ion_upstream_url": cfg.ion_upstream_url,
             "ollama_url": cfg.ollama_url,
             "lem_model": cfg.lem_model,
+            "hom_model": cfg.hom_model,
             "ion_model": cfg.ion_model,
+            "com_model": cfg.com_model,
             "max_concurrent": cfg.max_concurrent,
             "max_queue": cfg.max_queue,
             "queue_timeout_s": cfg.queue_timeout_s,
             "request_timeout_s": cfg.request_timeout_s,
+            "max_stream_duration_s": cfg.max_stream_duration_s,
+            "max_request_body_bytes": cfg.max_request_body_bytes,
+            "allow_remote_media_urls": cfg.allow_remote_media_urls,
             "default_rpm_limit": cfg.default_rpm_limit,
             "default_daily_token_limit": cfg.default_daily_token_limit,
             "exclusive_vram_guard": cfg.exclusive_vram_guard,
@@ -61,6 +76,11 @@ def _cmd_init(cfg: GatewayConfig, args: argparse.Namespace) -> int:
         active = db.list_keys(include_revoked=False)
         key_path = cfg.personal_key_path()
         if not active or args.rotate_key:
+            if args.rotate_key:
+                for old_rec in active:
+                    if old_rec.name == "personal-local":
+                        db.revoke_key(str(old_rec.id))
+                        print(f"Revoked previous personal-local key id={old_rec.id} ({old_rec.key_prefix})")
             raw_key, rec = db.create_key(
                 "personal-local",
                 rpm_limit=cfg.default_rpm_limit,
@@ -84,6 +104,13 @@ def _cmd_serve(cfg: GatewayConfig, args: argparse.Namespace) -> int:
         cfg.port = args.port
     if args.upstream:
         cfg.upstream_url = args.upstream.rstrip("/")
+
+    if cfg.host not in {"127.0.0.1", "localhost", "::1"}:
+        print(
+            f"[xall-api] SECURITY WARNING: Binding to non-loopback host '{cfg.host}'. "
+            "Ensure TLS termination, firewall rules, and XALL_API_ALLOWED_HOSTS are configured.",
+            file=sys.stderr,
+        )
 
     # Fail-closed guard: remind if no active keys exist yet
     db = GatewayDB(cfg.resolved_db_path())
