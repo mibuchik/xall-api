@@ -337,3 +337,21 @@ def test_atomic_quota_reservation_blocks_concurrent_overrun(tmp_path: Path) -> N
     r2.release()
     r3.release()
     db.close()
+
+
+def test_env_export_supports_powershell_and_cmd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("XALL_API_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XALL_API_DATA_DIR", str(tmp_path / "data"))
+    assert cli_main(["env", "openai", "--key", "xall_sk_test", "--shell", "powershell"]) == 0
+    ps_out = capsys.readouterr().out
+    assert "$env:OPENAI_BASE_URL = 'http://127.0.0.1:8787/v1'" in ps_out
+    assert "$env:OPENAI_API_KEY = 'xall_sk_test'" in ps_out
+
+    assert cli_main(["env", "claude-code", "--key", "xall_sk_test", "--shell", "cmd"]) == 0
+    cmd_out = capsys.readouterr().out
+    assert 'set "ANTHROPIC_BASE_URL=http://127.0.0.1:8787"' in cmd_out
+    assert 'set "ANTHROPIC_API_KEY=xall_sk_test"' in cmd_out

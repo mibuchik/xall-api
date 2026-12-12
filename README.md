@@ -29,23 +29,31 @@ Requests can target `xallmi-lem`, `xallmi-hom`, `xallbi-ion`, `xallbi-com`, `xal
 - **Hardened admission & bounds:** Enforces per-key RPM across all upstream-calling routes (including `/v1/models`, `/v1/status`, and `/v1/messages/count_tokens`), atomic in-flight daily token quota reservations with partial stream accounting, bounded request body size (`8 MiB` default), total SSE stream duration deadlines, redacted upstream error messages with correlation IDs, disabled upstream redirects/proxy env inheritance, and default rejection of remote media URLs (`data:image/*` allowed).
 - **Single-worker design:** RPM windows and in-flight quota reservations live in process memory; always run a single worker process per GPU.
 
-## Install from source
+## Install (Linux, Windows, macOS)
 
 Requires Python 3.12+ and a local `llama-server` / `xall-turbo` backend.
+
+### Quick install (`uv` or `pip`)
+
+```bash
+# Direct from GitHub (works immediately on Linux, Windows, macOS)
+uv tool install git+https://github.com/mibuchik/xall-api.git
+
+# Or via PyPI (once published)
+uv tool install xall-api
+# pip install xall-api
+```
+
+### From source
 
 ```bash
 git clone https://github.com/mibuchik/xall-api.git
 cd xall-api
 python -m venv .venv
-source .venv/bin/activate
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 pytest -q
-```
-
-Or install as a standalone CLI tool with `uv`:
-
-```bash
-uv tool install .
 ```
 
 ## Quick start
@@ -66,14 +74,27 @@ Copy [`.env.example`](.env.example) if you prefer overriding `~/.config/xall-api
 ## Claude Code
 
 ```bash
+# Linux / macOS
 eval "$(xall-api env claude-code)"
+claude
+```
+
+```powershell
+# Windows PowerShell
+xall-api env claude-code --shell powershell | Invoke-Expression
 claude
 ```
 
 ## OpenAI SDK and editors
 
 ```bash
+# Linux / macOS
 eval "$(xall-api env openai)"
+```
+
+```powershell
+# Windows PowerShell
+xall-api env openai --shell powershell | Invoke-Expression
 ```
 
 ## Keys and logs

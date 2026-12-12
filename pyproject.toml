@@ -16,20 +16,23 @@ classifiers = [
     "Environment :: Console",
     "Framework :: FastAPI",
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-
-[project.urls]
-Repository = "https://github.com/mibuchik/xall-api"
-Issues = "https://github.com/mibuchik/xall-api/issues"
-Models = "https://huggingface.co/Xall-AI"
 dependencies = [
     "fastapi>=0.115.0",
     "httpx>=0.27.0",
     "pydantic>=2.9.0",
     "uvicorn[standard]>=0.32.0",
 ]
+
+[project.urls]
+Homepage = "https://xall-ai.vercel.app"
+Repository = "https://github.com/mibuchik/xall-api"
+Issues = "https://github.com/mibuchik/xall-api/issues"
+Models = "https://huggingface.co/Xall-AI"
 
 [project.optional-dependencies]
 dev = [

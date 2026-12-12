@@ -22,7 +22,8 @@ from xall_api.db import GatewayDB
 
 def _write_secure_file(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
+    if os.name == "posix":
+        os.chmod(path.parent, 0o700)
     if path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlinked file: {path}")
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -33,7 +34,8 @@ def _write_secure_file(path: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        os.chmod(tmp_path, 0o600)
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -42,9 +44,10 @@ def _write_secure_file(path: Path, content: str) -> None:
 
 def _cmd_init(cfg: GatewayConfig, args: argparse.Namespace) -> int:
     cfg.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(cfg.config_dir, 0o700)
     cfg.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(cfg.data_dir, 0o700)
+    if os.name == "posix":
+        os.chmod(cfg.config_dir, 0o700)
+        os.chmod(cfg.data_dir, 0o700)
     cfg_file = cfg.config_file_path()
     if not cfg_file.exists() or args.force:
         payload = {
@@ -245,24 +248,40 @@ def _read_personal_key(cfg: GatewayConfig, override: str | None) -> str:
     return "<YOUR_XALL_API_KEY>"
 
 
+def _format_env_line(name: str, value: str, shell: str) -> str:
+    if shell == "powershell":
+        escaped = value.replace("'", "''")
+        return f"$env:{name} = '{escaped}'"
+    if shell == "cmd":
+        escaped = value.replace("^", "^^").replace("&", "^&").replace("|", "^|").replace("<", "^<").replace(">", "^>")
+        return f'set "{name}={escaped}"'
+    return f"export {name}={shlex.quote(value)}"
+
+
 def _cmd_env(cfg: GatewayConfig, args: argparse.Namespace) -> int:
     base = f"http://{cfg.host}:{cfg.port}"
     key = _read_personal_key(cfg, args.key)
-    q_base = shlex.quote(base)
-    q_key = shlex.quote(key)
+    shell = args.shell
+    if shell == "auto":
+        shell = "powershell" if os.name == "nt" else "posix"
+
     if args.target == "claude-code":
-        model = shlex.quote(args.model or "claude-sonnet-4-6")
-        print(f"export ANTHROPIC_BASE_URL={q_base}")
-        print(f"export ANTHROPIC_API_KEY={q_key}")
-        print(f"export ANTHROPIC_MODEL={model}")
-        print("export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
-        print("export CLAUDE_CODE_ATTRIBUTION_HEADER=0")
-        print("export CLAUDE_CODE_DISABLE_1M_CONTEXT=1")
-        print("export CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384")
+        model = args.model or "claude-sonnet-4-6"
+        pairs = [
+            ("ANTHROPIC_BASE_URL", base),
+            ("ANTHROPIC_API_KEY", key),
+            ("ANTHROPIC_MODEL", model),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1"),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "16384"),
+        ]
+        for k, v in pairs:
+            print(_format_env_line(k, v, shell))
         return 0
     if args.target == "openai":
-        print(f"export OPENAI_BASE_URL={shlex.quote(base + '/v1')}")
-        print(f"export OPENAI_API_KEY={q_key}")
+        for k, v in (("OPENAI_BASE_URL", f"{base}/v1"), ("OPENAI_API_KEY", key)):
+            print(_format_env_line(k, v, shell))
         return 0
     return 1
 
@@ -355,10 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--limit", type=int, default=25)
     p_logs.add_argument("--json", action="store_true")
 
-    p_env = sub.add_parser("env", help="Print ready-to-eval environment exports")
+    p_env = sub.add_parser("env", help="Print ready-to-eval environment exports (POSIX, PowerShell, CMD)")
     p_env.add_argument("target", choices=["claude-code", "openai"])
     p_env.add_argument("--key", default=None, help="Override API key value")
     p_env.add_argument("--model", default=None, help="Override default model (e.g. xallmi-lem, xallbi-ion, xall-auto)")
+    p_env.add_argument("--shell", default="auto", choices=["auto", "posix", "powershell", "cmd"], help="Shell syntax")
 
     sub.add_parser("doctor", help="Verify gateway health, fail-closed auth, keys, and xall-turbo upstream")
     return p

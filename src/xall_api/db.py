@@ -45,7 +45,8 @@ class GatewayDB:
         self.db_path = db_path
         self._lock = threading.Lock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.db_path.parent, 0o700)
+        if os.name == "posix":
+            os.chmod(self.db_path.parent, 0o700)
         if self.db_path.is_symlink():
             raise ValueError(f"Refusing to open symlinked database path: {self.db_path}")
         flags = os.O_CREAT | os.O_RDWR
@@ -53,13 +54,16 @@ class GatewayDB:
             flags |= os.O_NOFOLLOW
         fd = os.open(str(self.db_path), flags, 0o600)
         os.close(fd)
-        os.chmod(self.db_path, 0o600)
+        if os.name == "posix":
+            os.chmod(self.db_path, 0o600)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         self._tighten_sidecar_permissions()
 
     def _tighten_sidecar_permissions(self) -> None:
+        if os.name != "posix":
+            return
         for suffix in ("-wal", "-shm"):
             sidecar = Path(f"{self.db_path}{suffix}")
             if sidecar.exists() and not sidecar.is_symlink():
