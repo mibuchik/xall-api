@@ -134,6 +134,10 @@ def resolve_route(
         upstream = cfg.com_model
         default_effort = "over_ultra" if mega_think else "high"
         reason = "explicit_com"
+    elif low in {"xallbi-nam", "xallbi-nam:latest", "nam", "xall-nam", "xallbi-nam-73b"}:
+        upstream = cfg.nam_model
+        default_effort = "over_ultra" if mega_think else "low"
+        reason = "explicit_nam"
     elif "haiku" in low or "mini" in low or "flash" in low:
         upstream = cfg.lem_model
         default_effort = "ultra_low"
@@ -221,6 +225,7 @@ def build_model_catalog(cfg: GatewayConfig, upstream_ids: list[str] | None = Non
         ("xallmi-hom", "xall-ai"),
         ("xallbi-ion", "xall-ai"),
         ("xallbi-com", "xall-ai"),
+        ("xallbi-nam", "xall-ai"),
         ("xall-auto", "xall-ai"),
         ("xall-auto-compact", "xall-ai"),
         ("claude-sonnet-4-6", "xall-ai-compat"),

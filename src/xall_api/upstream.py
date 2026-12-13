@@ -200,8 +200,11 @@ class UpstreamClient:
             ion_models = {
                 self.cfg.ion_model.strip().lower(),
                 self.cfg.com_model.strip().lower(),
+                self.cfg.nam_model.strip().lower(),
                 "xallbi-ion",
                 "xallbi-com",
+                "xallbi-nam",
+                "xallbi-nam-73b",
             }
             if low in ion_models:
                 return self.cfg.ion_upstream_url.rstrip("/")

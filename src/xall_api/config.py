@@ -32,6 +32,7 @@ class GatewayConfig:
     hom_model: str = "xallmi-hom:latest"
     ion_model: str = "xallbi-ion:latest"
     com_model: str = "xallbi-com:latest"
+    nam_model: str = "xallbi-nam:latest"
     auto_prefer_compact: bool = False
     fallback_url: str = ""
     fallback_api_key: str = ""
@@ -86,6 +87,7 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
             "hom_model",
             "ion_model",
             "com_model",
+            "nam_model",
             "fallback_url",
             "fallback_api_key",
             "fallback_model",
@@ -136,6 +138,8 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         cfg.ion_model = v
     if v := os.environ.get("XALL_API_COM_MODEL"):
         cfg.com_model = v
+    if v := os.environ.get("XALL_API_NAM_MODEL"):
+        cfg.nam_model = v
     if v := os.environ.get("XALL_API_AUTO_PREFER_COMPACT"):
         cfg.auto_prefer_compact = _parse_bool(v)
     if v := os.environ.get("XALL_API_FALLBACK_URL"):
