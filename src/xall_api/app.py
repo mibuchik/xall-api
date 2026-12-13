@@ -37,6 +37,7 @@ from xall_api.translators.responses import (
     stream_chat_to_responses,
 )
 from xall_api.upstream import UpstreamClient, UpstreamError, estimate_text_tokens
+from xall_api.vault import KnowledgeVault
 
 
 class RequestValidationError(Exception):
@@ -366,6 +367,24 @@ def create_app(
         )
 
     # ------------------------------------------------------------------
+    # XaLL Knowledge Vault (`/v1/knowledge/search`)
+    # ------------------------------------------------------------------
+    knowledge_vault = KnowledgeVault()
+
+    @app.get("/v1/knowledge/search")
+    async def search_knowledge_vault(request: Request, q: str = "", limit: int = 5) -> JSONResponse:
+        authenticator.authenticate(request)
+        hits = knowledge_vault.search(q, limit=limit)
+        return JSONResponse(
+            content={
+                "available": knowledge_vault.available(),
+                "query": q,
+                "count": len(hits),
+                "results": hits,
+            }
+        )
+
+    # ------------------------------------------------------------------
     # Protocol 1: OpenAI Chat Completions (`/v1/chat/completions`)
     # ------------------------------------------------------------------
 
@@ -378,6 +397,7 @@ def create_app(
         requested_model = str(body.get("model") or "xall-auto")
         explicit_effort = body.pop("effort", None)
         mega_think = bool(body.pop("mega_think", False))
+        use_vault = bool(body.pop("knowledge_vault", True))
         # Always ignore client-supplied priority hints; derive priority strictly from trusted key policy.
         body.pop("xall_priority", None)
         priority = key_rec.priority
@@ -395,8 +415,14 @@ def create_app(
             str(body["reasoning_effort"]) if body.get("reasoning_effort") else None,
             fallback=route.reasoning_effort,
         )
+        enriched_messages = (
+            knowledge_vault.maybe_enrich_messages(body.get("messages"), upstream_model=route.upstream_model)
+            if use_vault
+            else body.get("messages")
+        )
         upstream_payload = {
             **body,
+            "messages": enriched_messages,
             "model": route.upstream_model,
             "reasoning_effort": eff_norm,
         }
