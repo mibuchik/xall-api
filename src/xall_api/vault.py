@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 DEFAULT_VAULT_PATH = Path(
@@ -119,7 +119,7 @@ class KnowledgeVault:
                             break
             finally:
                 conn.close()
-        except Exception:
+        except (sqlite3.Error, OSError):
             return results
         return results
 
