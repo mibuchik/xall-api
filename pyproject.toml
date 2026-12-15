@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xall-api"
-version = "0.3.0"
-description = "Headless local-first API Gateway for XaLL AI (XaLLmi LeM/HoM & XaLLbi IoN/CoM; OpenAI Chat, OpenAI Responses, Anthropic Messages / Claude Code, single-GPU fair queue, fail-closed virtual keys & quotas)"
+version = "0.4.0"
+description = "Headless local-first API Gateway for XaLL AI (XaLLbi NaM 73B MoA, XaLLbi IoN/CoM & XaLLmi LeM/HoM; OpenAI Chat, OpenAI Responses, Anthropic Messages / Claude Code, single-GPU fair queue, fail-closed virtual keys & quotas)"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]

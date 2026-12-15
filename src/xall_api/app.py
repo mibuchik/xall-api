@@ -281,11 +281,77 @@ def _try_extract_fast_session_title(body: dict[str, Any]) -> str | None:
     return chosen[0].upper() + chosen[1:] if len(chosen) > 1 else chosen.upper()
 
 
+_XALL_PERSONA_BLOCKS: dict[str, tuple[str, str]] = {
+    "xallbi-nam": (
+        "XaLLbi NaM",
+        "Ты — XaLLbi NaM (73B), флагманская языковая модель от компании XaLL AI на гибридной архитектуре Mixture of Architectures (MoA: Gated-DeltaNet, QSA 1M, 4-Stream Hyper-Connections, PLE, 384 MoE-эксперта на блок, Adaptive MoD и нативный MTP). На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi NaM (73B параметров) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил», «разобрал»).",
+    ),
+    "xallbi-ion": (
+        "XaLLbi IoN",
+        "Ты — XaLLbi IoN, полноразмерный дальноконтекстный MoE ИИ-инженер и системный архитектор (нативный контекст 1M токенов) от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi IoN от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
+    ),
+    "xallbi-com": (
+        "XaLLbi CoM",
+        "Ты — XaLLbi CoM, компактный дальноконтекстный MoE ИИ-инженер и системный архитектор (контекст 512K–1M токенов, R40-mixed) от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLbi CoM от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
+    ),
+    "xallmi-hom": (
+        "XaLLmi HoM",
+        "Ты — XaLLmi HoM (9B Compact), компактный дальноконтекстный ИИ-инженер по коду, архитектуре и интерфейсам от компании XaLL AI (256K контекст, XaLLPack DeltaNet-safe). На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLmi HoM (9B Compact) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
+    ),
+    "xallmi-lem": (
+        "XaLLmi LeM",
+        "Ты — XaLLmi LeM (9B), автономный ИИ-инженер по коду, архитектуре и интерфейсам от компании XaLL AI. На вопросы о том, кто ты, какая модель и кто тебя создал, отвечай прямо и уверенно: ты XaLLmi LeM (9B параметров) от компании XaLL AI (пиши в мужском роде: «проверил», «исправил»).",
+    ),
+}
+
+_WRONG_PERSONA_LINE_RE = re.compile(
+    r"^Ты — XaLL(?:mi|bi) (?:LeM|HoM|IoN|CoM|NaM)[^\n]*(?:\nНа вопросы о [^\n]*)?",
+    re.MULTILINE,
+)
+
+
+def _canonical_xall_family(model_name: str) -> str | None:
+    low = (model_name or "").strip().lower()
+    for key in ("xallbi-nam", "xallbi-com", "xallbi-ion", "xallmi-hom", "xallmi-lem"):
+        if key in low:
+            return key
+    return None
+
+
+def _normalize_xall_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure stale clients never inject a mismatched XaLL persona (e.g. LeM prompt sent to NaM/CoM/HoM)."""
+    fam = _canonical_xall_family(str(payload.get("model") or ""))
+    if fam is None:
+        return payload
+    expected_tag, replacement_header = _XALL_PERSONA_BLOCKS[fam]
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return payload
+
+    changed = False
+    new_msgs: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "system" or not isinstance(msg.get("content"), str):
+            new_msgs.append(msg)
+            continue
+        txt = msg["content"]
+        if expected_tag not in txt and _WRONG_PERSONA_LINE_RE.search(txt):
+            fixed_txt = _WRONG_PERSONA_LINE_RE.sub(replacement_header, txt, count=1)
+            new_msgs.append({**msg, "content": fixed_txt})
+            changed = True
+        else:
+            new_msgs.append(msg)
+    if not changed:
+        return payload
+    return {**payload, "messages": new_msgs}
+
+
 async def _call_chat_completion(
     upstream: Any,
     payload: dict[str, Any],
     fallback_info: dict[str, Any],
 ) -> dict[str, Any]:
+    payload = _normalize_xall_model_persona(payload)
     if isinstance(upstream, UpstreamClient):
         raw = await upstream.chat_completion(payload, used_fallback_out=fallback_info)
     else:
@@ -298,6 +364,7 @@ def _call_stream_chat_completion(
     payload: dict[str, Any],
     fallback_info: dict[str, Any],
 ) -> AsyncIterator[dict[str, Any]]:
+    payload = _normalize_xall_model_persona(payload)
     if isinstance(upstream, UpstreamClient):
         raw_stream = upstream.stream_chat_completion(payload, used_fallback_out=fallback_info)
     else:
