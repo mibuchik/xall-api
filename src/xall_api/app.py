@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -79,14 +81,216 @@ def _route_headers(route: RouteDecision, fallback_info: dict[str, Any] | None = 
     return headers
 
 
+_BUDGET_MARKERS = (
+    "Considering the limited time by the user, I have to give the solution based on the thinking directly now.",
+    "Анализ завершён, перехожу к точному коду.",
+)
+_TITLE_MSG_RE = re.compile(
+    r"<(?P<tag>message|conversation)>\s*(?P<body>.*?)\s*</(?P=tag)>\s*Reply with only the title\.\s*\Z",
+    re.DOTALL,
+)
+
+
+def _extract_promoted_visible_text(reasoning: str) -> str:
+    """Extract clean user-facing answer text when an unclosed <think> block left the reply in reasoning_content."""
+    cleaned = reasoning or ""
+    if "</think>" in cleaned:
+        after_close = cleaned.rsplit("</think>", 1)[1].strip()
+        if after_close:
+            return after_close
+        cleaned = cleaned.rsplit("</think>", 1)[0]
+    if cleaned.lstrip().startswith("<think>"):
+        cleaned = cleaned.lstrip()[len("<think>") :]
+    for marker in _BUDGET_MARKERS:
+        if marker in cleaned:
+            after_marker = cleaned.rsplit(marker, 1)[1].strip()
+            if after_marker:
+                return after_marker
+    return cleaned.strip()
+
+
+def _promote_chat_completion_visible_text(resp: dict[str, Any]) -> dict[str, Any]:
+    """Promote reasoning_content into message.content on terminal non-tool turns whose visible content is blank."""
+    choices = resp.get("choices")
+    if not isinstance(choices, list):
+        return resp
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            continue
+        finish_reason = choice.get("finish_reason")
+        has_tools = bool(msg.get("tool_calls") or msg.get("function_call")) or finish_reason in {
+            "tool_calls",
+            "function_call",
+        }
+        if has_tools:
+            continue
+        content_raw = msg.get("content")
+        has_visible = (isinstance(content_raw, str) and bool(content_raw.strip())) or (
+            isinstance(content_raw, list) and len(content_raw) > 0
+        )
+        if has_visible:
+            continue
+        reasoning_raw = msg.get("reasoning_content")
+        if isinstance(reasoning_raw, str) and reasoning_raw.strip():
+            promoted = _extract_promoted_visible_text(reasoning_raw)
+            if promoted:
+                msg["content"] = promoted
+    return resp
+
+
+async def _promote_stream_visible_text(
+    stream: AsyncIterator[dict[str, Any]],
+) -> AsyncIterator[dict[str, Any]]:
+    """Ensure a visible content delta is emitted BEFORE finish_reason if a non-tool turn only populated reasoning_content."""
+    saw_visible_content: dict[int, bool] = {}
+    saw_tool_calls: dict[int, bool] = {}
+    reasoning_parts: dict[int, list[str]] = {}
+    emitted_promotion: set[int] = set()
+    last_meta: dict[str, Any] = {}
+
+    try:
+        async for chunk in stream:
+            for meta_key in ("id", "object", "created", "model"):
+                if chunk.get(meta_key) is not None:
+                    last_meta[meta_key] = chunk[meta_key]
+
+            choices = chunk.get("choices")
+            if isinstance(choices, list):
+                for c in choices:
+                    if not isinstance(c, dict):
+                        continue
+                    idx = int(c.get("index") or 0)
+                    delta = c.get("delta")
+                    if isinstance(delta, dict):
+                        if delta.get("tool_calls") or delta.get("function_call"):
+                            saw_tool_calls[idx] = True
+                        c_val = delta.get("content")
+                        if isinstance(c_val, str) and c_val.strip():
+                            saw_visible_content[idx] = True
+                        rc_val = delta.get("reasoning_content")
+                        if isinstance(rc_val, str) and rc_val:
+                            reasoning_parts.setdefault(idx, []).append(rc_val)
+
+                    fr = c.get("finish_reason")
+                    if fr is not None:
+                        if fr in {"tool_calls", "function_call"}:
+                            saw_tool_calls[idx] = True
+                        if (
+                            idx not in emitted_promotion
+                            and not saw_visible_content.get(idx, False)
+                            and not saw_tool_calls.get(idx, False)
+                        ):
+                            promoted = _extract_promoted_visible_text("".join(reasoning_parts.get(idx, [])))
+                            if promoted:
+                                emitted_promotion.add(idx)
+                                saw_visible_content[idx] = True
+                                yield {
+                                    "id": chunk.get("id") or last_meta.get("id") or "chatcmpl-xall",
+                                    "object": chunk.get("object") or last_meta.get("object") or "chat.completion.chunk",
+                                    "created": chunk.get("created") or last_meta.get("created") or int(time.time()),
+                                    "model": chunk.get("model") or last_meta.get("model") or "",
+                                    "choices": [
+                                        {
+                                            "index": idx,
+                                            "delta": {"content": promoted},
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+
+            yield chunk
+
+        # Safety net if upstream closed cleanly without an explicit finish_reason chunk
+        for idx, parts in reasoning_parts.items():
+            if (
+                idx not in emitted_promotion
+                and not saw_visible_content.get(idx, False)
+                and not saw_tool_calls.get(idx, False)
+            ):
+                promoted = _extract_promoted_visible_text("".join(parts))
+                if promoted:
+                    emitted_promotion.add(idx)
+                    yield {
+                        "id": last_meta.get("id") or "chatcmpl-xall",
+                        "object": last_meta.get("object") or "chat.completion.chunk",
+                        "created": last_meta.get("created") or int(time.time()),
+                        "model": last_meta.get("model") or "",
+                        "choices": [
+                            {
+                                "index": idx,
+                                "delta": {"content": promoted},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+    finally:
+        await _close_async_iter(stream)
+
+
+def _try_extract_fast_session_title(body: dict[str, Any]) -> str | None:
+    """Detect XaLL Code SessionTitle probes so single-slot local GPU KV cache is never evicted by title generation."""
+    if body.get("tools") or body.get("tool_choice"):
+        return None
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return None
+    raw_content = last.get("content")
+    if isinstance(raw_content, str):
+        user_text = raw_content
+    elif isinstance(raw_content, list):
+        user_text = "\n".join(
+            str(p.get("text") or "")
+            for p in raw_content
+            if isinstance(p, dict) and p.get("type") in {"text", "input_text"}
+        )
+    else:
+        return None
+
+    match = _TITLE_MSG_RE.search(user_text)
+    if not match:
+        return None
+
+    inner = match.group("body").strip()
+    if "[Current User Task]" in inner:
+        inner = inner.rsplit("[Current User Task]", 1)[1].strip()
+    elif "Original request:\n" in inner:
+        inner = inner.split("Original request:\n", 1)[1]
+        if "\n\nRecent conversation:" in inner:
+            inner = inner.split("\n\nRecent conversation:", 1)[0]
+        inner = inner.strip()
+
+    chosen = ""
+    for raw_line in inner.splitlines():
+        line = re.sub(r"^[#>*`\-\s]+", "", raw_line).strip().strip("`\"'")
+        if not line or line.startswith("[") and line.endswith("]"):
+            continue
+        chosen = re.sub(r"\s+", " ", line)
+        break
+
+    if not chosen:
+        return "XaLL Session"
+    if len(chosen) > 56:
+        cut = chosen[:53].rsplit(" ", 1)[0]
+        chosen = f"{cut if len(cut) >= 16 else chosen[:53]}..."
+    return chosen[0].upper() + chosen[1:] if len(chosen) > 1 else chosen.upper()
+
+
 async def _call_chat_completion(
     upstream: Any,
     payload: dict[str, Any],
     fallback_info: dict[str, Any],
 ) -> dict[str, Any]:
     if isinstance(upstream, UpstreamClient):
-        return await upstream.chat_completion(payload, used_fallback_out=fallback_info)
-    return await upstream.chat_completion(payload)
+        raw = await upstream.chat_completion(payload, used_fallback_out=fallback_info)
+    else:
+        raw = await upstream.chat_completion(payload)
+    return _promote_chat_completion_visible_text(raw)
 
 
 def _call_stream_chat_completion(
@@ -95,8 +299,10 @@ def _call_stream_chat_completion(
     fallback_info: dict[str, Any],
 ) -> AsyncIterator[dict[str, Any]]:
     if isinstance(upstream, UpstreamClient):
-        return upstream.stream_chat_completion(payload, used_fallback_out=fallback_info)
-    return upstream.stream_chat_completion(payload)
+        raw_stream = upstream.stream_chat_completion(payload, used_fallback_out=fallback_info)
+    else:
+        raw_stream = upstream.stream_chat_completion(payload)
+    return _promote_stream_visible_text(raw_stream)
 
 
 async def _read_bounded_json(request: Request, max_bytes: int) -> dict[str, Any]:
@@ -411,6 +617,57 @@ def create_app(
             messages=body.get("messages"),
             has_tools=bool(body.get("tools")),
         )
+        fast_title = _try_extract_fast_session_title(body) if config.fast_session_title else None
+        if fast_title is not None:
+            fast_headers = {**_route_headers(route), "X-XaLL-Fast-Title": "true"}
+            created_ts = int(time.time())
+            cmpl_id = f"chatcmpl-title-{uuid.uuid4().hex[:12]}"
+            comp_est = max(1, estimate_text_tokens(fast_title))
+            if not is_stream:
+                return JSONResponse(
+                    content={
+                        "id": cmpl_id,
+                        "object": "chat.completion",
+                        "created": created_ts,
+                        "model": route.upstream_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": fast_title},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 0,
+                            "completion_tokens": comp_est,
+                            "total_tokens": comp_est,
+                        },
+                    },
+                    headers=fast_headers,
+                )
+
+            async def _fast_title_sse() -> AsyncIterator[str]:
+                first = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": route.upstream_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": fast_title}, "finish_reason": None}],
+                }
+                second = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": route.upstream_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": comp_est, "total_tokens": comp_est},
+                }
+                yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(second, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_fast_title_sse(), media_type="text/event-stream", headers=fast_headers)
+
         eff_norm = normalize_upstream_reasoning_effort(
             str(body["reasoning_effort"]) if body.get("reasoning_effort") else None,
             fallback=route.reasoning_effort,

@@ -220,3 +220,225 @@ async def test_qwen4_reasoning_effort_normalization_and_vision_responses(tmp_pat
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]
     db.close()
+
+
+class _MockReasoningOnlyUpstream(_MockOpenAIUpstream):
+    """Simulates llama-server --reasoning-format deepseek when an unclosed <think> leaves the answer in reasoning_content."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+        self.tool_mode = False
+
+    async def chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls += 1
+        self.last_payload = payload
+        if self.tool_mode:
+            return {
+                "id": "chatcmpl-tc1",
+                "object": "chat.completion",
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning_content": "I should inspect package.json first.",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "read", "arguments": "{\"path\":\"package.json\"}"},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 18, "total_tokens": 68},
+            }
+        return {
+            "id": "chatcmpl-rc1",
+            "object": "chat.completion",
+            "model": payload["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "Привет! Чем могу помочь?\n",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38},
+        }
+
+    async def stream_chat_completion(self, payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        self.calls += 1
+        self.last_payload = payload
+        if self.tool_mode:
+            yield {
+                "id": "chatcmpl-rtc",
+                "object": "chat.completion.chunk",
+                "model": payload["model"],
+                "choices": [
+                    {"index": 0, "delta": {"role": "assistant", "reasoning_content": "Inspecting file..."}, "finish_reason": None}
+                ],
+            }
+            yield {
+                "id": "chatcmpl-rtc",
+                "object": "chat.completion.chunk",
+                "model": payload["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "read", "arguments": "{}"},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+            return
+
+        yield {
+            "id": "chatcmpl-rstream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": payload["model"],
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": None, "reasoning_content": "Привет! "}, "finish_reason": None}
+            ],
+        }
+        yield {
+            "id": "chatcmpl-rstream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": payload["model"],
+            "choices": [
+                {"index": 0, "delta": {"reasoning_content": "Чем могу помочь?\n"}, "finish_reason": None}
+            ],
+        }
+        yield {
+            "id": "chatcmpl-rstream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": payload["model"],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 8, "total_tokens": 50},
+        }
+
+
+@pytest.mark.asyncio
+async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fast_title_preserves_gpu(tmp_path: Path) -> None:
+    db = GatewayDB(tmp_path / "promo.db")
+    cfg = GatewayConfig(db_path=tmp_path / "promo.db")
+    mock = _MockReasoningOnlyUpstream()
+    app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
+    key, _ = db.create_key("xall-code")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Non-streaming OpenAI Chat promotes reasoning_content into message.content
+        r_ns = await client.post(
+            "/v1/chat/completions",
+            json={"model": "xallmi-hom#advanced", "messages": [{"role": "user", "content": "привет"}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_ns.status_code == 200
+        assert r_ns.json()["choices"][0]["message"]["content"] == "Привет! Чем могу помочь?"
+
+        # 2. Streaming OpenAI Chat emits delta.content BEFORE finish_reason == 'stop'
+        r_st = await client.post(
+            "/v1/chat/completions",
+            json={"model": "xallmi-hom#advanced", "stream": True, "messages": [{"role": "user", "content": "привет"}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_st.status_code == 200
+        chunks = [
+            json.loads(line[5:].strip())
+            for line in r_st.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        content_idx = next(
+            i for i, c in enumerate(chunks) if (c.get("choices") or [{}])[0].get("delta", {}).get("content")
+        )
+        stop_idx = next(
+            i for i, c in enumerate(chunks) if (c.get("choices") or [{}])[0].get("finish_reason") == "stop"
+        )
+        assert content_idx < stop_idx
+        assert chunks[content_idx]["choices"][0]["delta"]["content"] == "Привет! Чем могу помочь?"
+
+        # 3. Responses API & Anthropic Messages also get non-empty visible text
+        r_resp = await client.post(
+            "/v1/responses",
+            json={"model": "xallmi-hom", "input": "привет", "stream": False},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_resp.status_code == 200
+        assert r_resp.json()["output_text"] == "Привет! Чем могу помочь?"
+
+        r_anth = await client.post(
+            "/v1/messages",
+            json={"model": "xallmi-hom", "max_tokens": 128, "messages": [{"role": "user", "content": "привет"}]},
+            headers={"x-api-key": key},
+        )
+        assert r_anth.status_code == 200
+        text_blocks = [b["text"] for b in r_anth.json()["content"] if b["type"] == "text"]
+        assert text_blocks == ["Привет! Чем могу помочь?"]
+
+        # 4. Tool-call turns must NEVER promote reasoning_content into content
+        mock.tool_mode = True
+        r_tc = await client.post(
+            "/v1/chat/completions",
+            json={"model": "xallmi-hom#advanced", "stream": True, "messages": [{"role": "user", "content": "check pkg"}]},
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_tc.status_code == 200
+        tc_chunks = [
+            json.loads(line[5:].strip())
+            for line in r_tc.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        assert not any((c.get("choices") or [{}])[0].get("delta", {}).get("content") for c in tc_chunks)
+
+        # 5. SessionTitle probe returns cleanly in <1ms without hitting upstream GPU / evicting KV cache
+        calls_before = mock.calls
+        title_prompt = (
+            "Here is the first message of the conversation:\n\n"
+            "<message>\n[Workspace Instructions]\nAGENTS\n\n[Current User Task]\nисправь баг авторизации в main.ts\n</message>\n\n"
+            "Reply with only the title."
+        )
+        r_title = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "xallmi-lem:latest",
+                "stream": True,
+                "messages": [
+                    {"role": "system", "content": "Generate a concise title."},
+                    {"role": "user", "content": title_prompt},
+                ],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_title.status_code == 200
+        assert r_title.headers.get("X-XaLL-Fast-Title") == "true"
+        assert mock.calls == calls_before
+        title_chunks = [
+            json.loads(line[5:].strip())
+            for line in r_title.text.splitlines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"
+        ]
+        title_text = "".join((c.get("choices") or [{}])[0].get("delta", {}).get("content") or "" for c in title_chunks)
+        assert title_text == "Исправь баг авторизации в main.ts"
+    db.close()

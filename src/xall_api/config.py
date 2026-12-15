@@ -49,6 +49,7 @@ class GatewayConfig:
     default_rpm_limit: int = 60
     default_daily_token_limit: int = 2_000_000
     exclusive_vram_guard: bool = True
+    fast_session_title: bool = True
     config_dir: Path = field(default_factory=default_config_dir)
     data_dir: Path = field(default_factory=default_data_dir)
     db_path: Path | None = None
@@ -110,6 +111,8 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
                 setattr(cfg, key, float(raw[key]))
         if "exclusive_vram_guard" in raw:
             cfg.exclusive_vram_guard = bool(raw["exclusive_vram_guard"])
+        if "fast_session_title" in raw:
+            cfg.fast_session_title = bool(raw["fast_session_title"])
         if "auto_prefer_compact" in raw:
             cfg.auto_prefer_compact = bool(raw["auto_prefer_compact"])
         if "allow_remote_media_urls" in raw:
@@ -168,6 +171,8 @@ def load_config(config_path: Path | None = None) -> GatewayConfig:
         cfg.allowed_hosts = tuple(h.strip().lower() for h in v.split(",") if h.strip())
     if v := os.environ.get("XALL_API_EXCLUSIVE_VRAM"):
         cfg.exclusive_vram_guard = _parse_bool(v)
+    if v := os.environ.get("XALL_API_FAST_SESSION_TITLE"):
+        cfg.fast_session_title = _parse_bool(v)
     if v := os.environ.get("XALL_API_DB_PATH"):
         cfg.db_path = Path(v)
 
