@@ -23,6 +23,7 @@ from xall_api.queue_manager import QueueOverloadedError, SingleGPUQueue
 from xall_api.router import (
     RouteDecision,
     build_model_catalog,
+    clamp_thinking_budget,
     normalize_upstream_reasoning_effort,
     resolve_route,
 )
@@ -83,7 +84,18 @@ def _route_headers(route: RouteDecision, fallback_info: dict[str, Any] | None = 
 
 _BUDGET_MARKERS = (
     "Considering the limited time by the user, I have to give the solution based on the thinking directly now.",
+    "Thinking budget reached",
     "Анализ завершён, перехожу к точному коду.",
+)
+_INTERNAL_COT_RE = re.compile(
+    r"(?:^|\b)(?:the user (?:wants|asked|says|is asking)|let me (?:think|check|recompute|analyze|verify)|"
+    r"actually,\s*let(?:'s| me)|i need to (?:check|think|solve|stop)|hmm,\s*(?:let|maybe|but)|"
+    r"пользователь просит|давай(?:те)? подумаем|сначала проверю)\b",
+    re.IGNORECASE,
+)
+_NO_TOOLS_CHAT_HINT = (
+    "Режим диалога без инструментов: внешние утилиты (`shell`, чтение/запись файлов) в этом запросе не подключены — "
+    "не планируй их вызов в рассуждениях и сразу давай готовый ответ."
 )
 _TITLE_MSG_RE = re.compile(
     r"<(?P<tag>message|conversation)>\s*(?P<body>.*?)\s*</(?P=tag)>\s*Reply with only the title\.\s*\Z",
@@ -91,26 +103,26 @@ _TITLE_MSG_RE = re.compile(
 )
 
 
-def _extract_promoted_visible_text(reasoning: str) -> str:
-    """Extract clean user-facing answer text when an unclosed <think> block left the reply in reasoning_content."""
+def _extract_promoted_visible_text(reasoning: str, *, finish_reason: str | None = None) -> str:
+    """Extract clean user-facing answer text without EVER leaking raw unclosed <think> monologue."""
     cleaned = reasoning or ""
     if "</think>" in cleaned:
-        after_close = cleaned.rsplit("</think>", 1)[1].strip()
-        if after_close:
-            return after_close
-        cleaned = cleaned.rsplit("</think>", 1)[0]
-    if cleaned.lstrip().startswith("<think>"):
-        cleaned = cleaned.lstrip()[len("<think>") :]
+        return cleaned.rsplit("</think>", 1)[1].strip()
     for marker in _BUDGET_MARKERS:
         if marker in cleaned:
-            after_marker = cleaned.rsplit(marker, 1)[1].strip()
-            if after_marker:
-                return after_marker
-    return cleaned.strip()
+            return cleaned.rsplit(marker, 1)[1].strip()
+    if finish_reason != "stop":
+        return ""
+    if cleaned.lstrip().startswith("<think>"):
+        cleaned = cleaned.lstrip()[len("<think>") :]
+    stripped = cleaned.strip()
+    if not stripped or len(stripped) > 320 or _INTERNAL_COT_RE.search(stripped):
+        return ""
+    return stripped
 
 
 def _promote_chat_completion_visible_text(resp: dict[str, Any]) -> dict[str, Any]:
-    """Promote reasoning_content into message.content on terminal non-tool turns whose visible content is blank."""
+    """Promote short direct stop replies when an unclosed <think> left visible content blank (never on length)."""
     choices = resp.get("choices")
     if not isinstance(choices, list):
         return resp
@@ -125,7 +137,7 @@ def _promote_chat_completion_visible_text(resp: dict[str, Any]) -> dict[str, Any
             "tool_calls",
             "function_call",
         }
-        if has_tools:
+        if has_tools or finish_reason == "length":
             continue
         content_raw = msg.get("content")
         has_visible = (isinstance(content_raw, str) and bool(content_raw.strip())) or (
@@ -135,7 +147,7 @@ def _promote_chat_completion_visible_text(resp: dict[str, Any]) -> dict[str, Any
             continue
         reasoning_raw = msg.get("reasoning_content")
         if isinstance(reasoning_raw, str) and reasoning_raw.strip():
-            promoted = _extract_promoted_visible_text(reasoning_raw)
+            promoted = _extract_promoted_visible_text(reasoning_raw, finish_reason=str(finish_reason or ""))
             if promoted:
                 msg["content"] = promoted
     return resp
@@ -144,9 +156,10 @@ def _promote_chat_completion_visible_text(resp: dict[str, Any]) -> dict[str, Any
 async def _promote_stream_visible_text(
     stream: AsyncIterator[dict[str, Any]],
 ) -> AsyncIterator[dict[str, Any]]:
-    """Ensure a visible content delta is emitted BEFORE finish_reason if a non-tool turn only populated reasoning_content."""
+    """Ensure a visible content delta is emitted BEFORE finish_reason='stop' only for clean non-CoT replies."""
     saw_visible_content: dict[int, bool] = {}
     saw_tool_calls: dict[int, bool] = {}
+    last_finish_reason: dict[int, str] = {}
     reasoning_parts: dict[int, list[str]] = {}
     emitted_promotion: set[int] = set()
     last_meta: dict[str, Any] = {}
@@ -176,14 +189,20 @@ async def _promote_stream_visible_text(
 
                     fr = c.get("finish_reason")
                     if fr is not None:
-                        if fr in {"tool_calls", "function_call"}:
+                        fr_str = str(fr)
+                        last_finish_reason[idx] = fr_str
+                        if fr_str in {"tool_calls", "function_call"}:
                             saw_tool_calls[idx] = True
                         if (
-                            idx not in emitted_promotion
+                            fr_str != "length"
+                            and idx not in emitted_promotion
                             and not saw_visible_content.get(idx, False)
                             and not saw_tool_calls.get(idx, False)
                         ):
-                            promoted = _extract_promoted_visible_text("".join(reasoning_parts.get(idx, [])))
+                            promoted = _extract_promoted_visible_text(
+                                "".join(reasoning_parts.get(idx, [])),
+                                finish_reason=fr_str,
+                            )
                             if promoted:
                                 emitted_promotion.add(idx)
                                 saw_visible_content[idx] = True
@@ -203,14 +222,16 @@ async def _promote_stream_visible_text(
 
             yield chunk
 
-        # Safety net if upstream closed cleanly without an explicit finish_reason chunk
+        # Safety net only when upstream closed without length truncation or tool calls
         for idx, parts in reasoning_parts.items():
+            fr_seen = last_finish_reason.get(idx, "stop")
             if (
-                idx not in emitted_promotion
+                fr_seen != "length"
+                and idx not in emitted_promotion
                 and not saw_visible_content.get(idx, False)
                 and not saw_tool_calls.get(idx, False)
             ):
-                promoted = _extract_promoted_visible_text("".join(parts))
+                promoted = _extract_promoted_visible_text("".join(parts), finish_reason=fr_seen)
                 if promoted:
                     emitted_promotion.add(idx)
                     yield {
@@ -328,6 +349,7 @@ def _normalize_xall_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(messages, list) or not messages:
         return payload
 
+    has_tools = bool(payload.get("tools"))
     changed = False
     new_msgs: list[Any] = []
     for msg in messages:
@@ -335,9 +357,13 @@ def _normalize_xall_model_persona(payload: dict[str, Any]) -> dict[str, Any]:
             new_msgs.append(msg)
             continue
         txt = msg["content"]
-        if expected_tag not in txt and _WRONG_PERSONA_LINE_RE.search(txt):
-            fixed_txt = _WRONG_PERSONA_LINE_RE.sub(replacement_header, txt, count=1)
-            new_msgs.append({**msg, "content": fixed_txt})
+        next_txt = txt
+        if expected_tag not in next_txt and _WRONG_PERSONA_LINE_RE.search(next_txt):
+            next_txt = _WRONG_PERSONA_LINE_RE.sub(replacement_header, next_txt, count=1)
+        if not has_tools and expected_tag in next_txt and _NO_TOOLS_CHAT_HINT not in next_txt:
+            next_txt = f"{next_txt}\n{_NO_TOOLS_CHAT_HINT}"
+        if next_txt != txt:
+            new_msgs.append({**msg, "content": next_txt})
             changed = True
         else:
             new_msgs.append(msg)
@@ -755,17 +781,26 @@ def create_app(
             merged_kwargs = dict(existing_kwargs) if isinstance(existing_kwargs, dict) else {}
             merged_kwargs.setdefault("enable_thinking", False)
             upstream_payload["chat_template_kwargs"] = merged_kwargs
-        elif (
-            route.thinking_budget
-            and route.thinking_budget > 0
-            and "thinking_budget_tokens" not in upstream_payload
-        ):
-            upstream_payload["thinking_budget_tokens"] = route.thinking_budget
-            upstream_payload.setdefault(
-                "reasoning_budget_message",
-                "\n\nConsidering the limited time by the user, "
-                "I have to give the solution based on the thinking directly now.\n",
+            upstream_payload.pop("thinking_budget_tokens", None)
+            upstream_payload.pop("reasoning_budget_message", None)
+        else:
+            raw_max = upstream_payload.get("max_tokens") or upstream_payload.get("max_completion_tokens")
+            try:
+                max_tok_int = int(raw_max) if raw_max is not None else None
+            except (TypeError, ValueError):
+                max_tok_int = None
+            clamped_budget = clamp_thinking_budget(
+                route.thinking_budget,
+                max_tokens=max_tok_int,
+                requested_budget=upstream_payload.get("thinking_budget_tokens"),
             )
+            if clamped_budget and clamped_budget > 0:
+                upstream_payload["thinking_budget_tokens"] = clamped_budget
+                upstream_payload.setdefault(
+                    "reasoning_budget_message",
+                    "\n\nConsidering the limited time by the user, "
+                    "I have to give the solution based on the thinking directly now.\n",
+                )
 
         prompt_text_est = _flatten_chat_messages_for_estimate(body.get("messages"))
         prompt_tok_est = estimate_text_tokens(prompt_text_est) if prompt_text_est else 0

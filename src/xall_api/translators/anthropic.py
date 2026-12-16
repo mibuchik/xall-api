@@ -17,7 +17,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from xall_api.router import RouteDecision
+from xall_api.router import RouteDecision, clamp_thinking_budget
 from xall_api.upstream import estimate_text_tokens
 
 _BILLING_HEADER_RE = re.compile(r"^\s*x-anthropic-billing-header\s*:.*$", re.IGNORECASE | re.MULTILINE)
@@ -151,21 +151,24 @@ def anthropic_to_openai_request(body: dict[str, Any], route: RouteDecision) -> d
         oa_messages.append({"role": "system", "content": sys_text})
     oa_messages.extend(_convert_anthropic_messages(body.get("messages") or []))
 
+    max_tok = int(body.get("max_tokens") or 4096)
     payload: dict[str, Any] = {
         "model": route.upstream_model,
         "messages": oa_messages,
-        "max_tokens": int(body.get("max_tokens") or 4096),
+        "max_tokens": max_tok,
         "stream": bool(body.get("stream", False)),
         "reasoning_effort": route.reasoning_effort,
     }
     if route.reasoning_effort == "none":
         payload["chat_template_kwargs"] = {"enable_thinking": False}
-    elif route.thinking_budget and route.thinking_budget > 0:
-        payload["thinking_budget_tokens"] = route.thinking_budget
-        payload["reasoning_budget_message"] = (
-            "\n\nConsidering the limited time by the user, "
-            "I have to give the solution based on the thinking directly now.\n"
-        )
+    else:
+        clamped_budget = clamp_thinking_budget(route.thinking_budget, max_tokens=max_tok)
+        if clamped_budget and clamped_budget > 0:
+            payload["thinking_budget_tokens"] = clamped_budget
+            payload["reasoning_budget_message"] = (
+                "\n\nConsidering the limited time by the user, "
+                "I have to give the solution based on the thinking directly now.\n"
+            )
 
     if body.get("temperature") is not None:
         payload["temperature"] = float(body["temperature"])

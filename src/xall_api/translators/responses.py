@@ -8,7 +8,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from xall_api.router import RouteDecision
+from xall_api.router import RouteDecision, clamp_thinking_budget
 from xall_api.upstream import estimate_text_tokens
 
 
@@ -85,18 +85,24 @@ def responses_to_chat_request(
         "stream": bool(body.get("stream", False)),
         "reasoning_effort": route.reasoning_effort,
     }
+    max_tok: int | None = None
+    if body.get("max_output_tokens") is not None:
+        max_tok = int(body["max_output_tokens"])
+        payload["max_tokens"] = max_tok
+    elif body.get("max_tokens") is not None:
+        max_tok = int(body["max_tokens"])
+        payload["max_tokens"] = max_tok
+
     if route.reasoning_effort == "none":
         payload["chat_template_kwargs"] = {"enable_thinking": False}
-    elif route.thinking_budget and route.thinking_budget > 0:
-        payload["thinking_budget_tokens"] = route.thinking_budget
-        payload["reasoning_budget_message"] = (
-            "\n\nConsidering the limited time by the user, "
-            "I have to give the solution based on the thinking directly now.\n"
-        )
-    if body.get("max_output_tokens") is not None:
-        payload["max_tokens"] = int(body["max_output_tokens"])
-    elif body.get("max_tokens") is not None:
-        payload["max_tokens"] = int(body["max_tokens"])
+    else:
+        clamped_budget = clamp_thinking_budget(route.thinking_budget, max_tokens=max_tok)
+        if clamped_budget and clamped_budget > 0:
+            payload["thinking_budget_tokens"] = clamped_budget
+            payload["reasoning_budget_message"] = (
+                "\n\nConsidering the limited time by the user, "
+                "I have to give the solution based on the thinking directly now.\n"
+            )
     if body.get("temperature") is not None:
         payload["temperature"] = float(body["temperature"])
     if body.get("top_p") is not None:

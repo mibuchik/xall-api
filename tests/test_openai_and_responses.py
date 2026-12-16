@@ -442,3 +442,93 @@ async def test_reasoning_only_stop_promotes_visible_content_before_finish_and_fa
         title_text = "".join((c.get("choices") or [{}])[0].get("delta", {}).get("content") or "" for c in title_chunks)
         assert title_text == "Исправь баг авторизации в main.ts"
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_truncated_reasoning_never_leaks_into_answer_and_budget_clamps_below_max_tokens(tmp_path: Path) -> None:
+    """Regression test: 2-minute length-truncated <think> must never dump raw thoughts into content, and -1 budget is clamped."""
+    from xall_api.app import _promote_chat_completion_visible_text, _promote_stream_visible_text
+
+    async def _truncated_stream() -> AsyncIterator[dict[str, Any]]:
+        yield {
+            "id": "chatcmpl-trunc",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "xallbi-nam:latest",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "reasoning_content": "The user wants me to analyze the router. Let me think step by step... OK, I need",
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "chatcmpl-trunc",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "xallbi-nam:latest",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+        }
+
+    emitted = [ch async for ch in _promote_stream_visible_text(_truncated_stream())]
+    assert not any((c.get("choices") or [{}])[0].get("delta", {}).get("content") for c in emitted)
+
+    non_stream = _promote_chat_completion_visible_text(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "Let me think about this problem carefully...",
+                    },
+                    "finish_reason": "length",
+                }
+            ]
+        }
+    )
+    assert non_stream["choices"][0]["message"]["content"] == ""
+
+    db = GatewayDB(tmp_path / "clamp.db")
+    cfg = GatewayConfig(db_path=tmp_path / "clamp.db")
+    mock = _MockOpenAIUpstream()
+    app = create_app(cfg, db=db, upstream=mock)  # type: ignore[arg-type]
+    key, _ = db.create_key("clamp-test")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Even if client passes thinking_budget_tokens=-1 with max_tokens=16384, gateway clamps to 8192 (reserving 8192 for answer)
+        r_code = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "xallbi-nam#over_ultra",
+                "max_tokens": 16384,
+                "thinking_budget_tokens": -1,
+                "messages": [{"role": "user", "content": "Deep check"}],
+            },
+            headers={"Authorization": f"Bearer {key}"},
+        )
+        assert r_code.status_code == 200
+        assert mock.last_payload is not None
+        assert mock.last_payload["thinking_budget_tokens"] == 8192
+
+        # On /v1/messages with max_tokens=6144 and mega_think=True, budget clamps to 4096 (< 6144)
+        r_msg = await client.post(
+            "/v1/messages",
+            json={
+                "model": "xallbi-nam",
+                "effort": "over_ultra",
+                "mega_think": True,
+                "max_tokens": 6144,
+                "messages": [{"role": "user", "content": "Deep chat"}],
+            },
+            headers={"x-api-key": key},
+        )
+        assert r_msg.status_code == 200
+        assert mock.last_payload["thinking_budget_tokens"] == 4096
+    db.close()

@@ -15,10 +15,48 @@ EFFORT_TO_REASONING: dict[str, tuple[str, int | None]] = {
     "low": ("low", 512),
     "advanced": ("low", 1536),
     "high": ("high", 3072),
-    "mega": ("high", 6144),
-    "ultra": ("xhigh", 10240),
-    "over_ultra": ("xhigh", 16384),
+    "mega": ("high", 4096),
+    "ultra": ("xhigh", 6144),
+    "over_ultra": ("xhigh", 8192),
 }
+
+
+def clamp_thinking_budget(
+    route_budget: int | None,
+    *,
+    max_tokens: int | None = None,
+    requested_budget: Any = None,
+) -> int | None:
+    """Guarantee thinking_budget_tokens stays strictly below max_tokens so </think> always closes cleanly."""
+    if route_budget == 0:
+        return None
+
+    req_int: int | None = None
+    if isinstance(requested_budget, int) and not isinstance(requested_budget, bool):
+        req_int = requested_budget
+    elif isinstance(requested_budget, str) and requested_budget.lstrip("-").isdigit():
+        req_int = int(requested_budget)
+
+    if req_int == 0:
+        return 0
+    if req_int is not None and req_int > 0:
+        desired = req_int
+    else:
+        # Replace unlimited (-1) or omitted budget with bounded route budget (max 8192)
+        desired = route_budget if (route_budget is not None and route_budget > 0) else 8192
+
+    if max_tokens is not None and max_tokens > 0:
+        if max_tokens >= 16384:
+            cap = max_tokens - 8192
+        elif max_tokens >= 2048:
+            cap = min(8192, max_tokens - max(1024, max_tokens // 3))
+        elif max_tokens > 64:
+            cap = max(32, (max_tokens * 2) // 3)
+        else:
+            cap = max(8, max_tokens // 2)
+        desired = min(desired, cap)
+
+    return max(8, desired)
 
 _REASONING_EFFORT_CANON: dict[str, str] = {
     "off": "none",
